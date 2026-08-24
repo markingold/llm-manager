@@ -22,9 +22,12 @@ def isolated_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(server, "PROVIDER_STATE_PATH", state_dir / "provider_runtime_state.json")
     monkeypatch.setattr(server, "RUNTIME_DB_PATH", state_dir / "runtime.db")
     monkeypatch.setattr(server, "SLOT_BACKENDS_PATH", state_dir / "slot_backends.json")
+    monkeypatch.setattr(server, "SLOT_RUNTIME_SETTINGS_PATH", state_dir / "slot_runtime_settings.json")
+    monkeypatch.setattr(server, "SLOT_GPU_ASSIGNMENTS_PATH", state_dir / "slot_gpu_assignments.json")
     monkeypatch.setattr(server, "PROVIDER_MODELS_PATH", tmp_path / "provider_models.json")
     monkeypatch.setattr(server, "PROVIDER_POLICIES_PATH", tmp_path / "provider_policies.json")
     monkeypatch.setattr(server, "MODELS_DIR", models_dir)
+    monkeypatch.setattr(server, "EMBED_MODELS_DIR", models_dir)
     monkeypatch.setattr(server, "ENGINES_ROOT", engines_dir)
     monkeypatch.setattr(server, "LOGS_DIR", logs_dir)
     monkeypatch.setattr(server, "ENV_PATH", secrets_dir / ".env")
@@ -32,6 +35,7 @@ def isolated_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(model_inspector, "MODELS_DIR", str(models_dir))
     monkeypatch.setenv("EVAL_WORKER_AUTOSTART", "0")
     monkeypatch.setenv("EVAL_SCHEDULER_AUTOSTART", "0")
+    monkeypatch.setenv("LLM_RESOURCE_MANAGER_AUTOSTART", "0")
     server.EVAL_SCHEDULER_STOP_EVENT.set()
     server.EVAL_SCHEDULER_STARTED = False
     server.RUNTIME_STORE_CACHE = None

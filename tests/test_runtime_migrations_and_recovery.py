@@ -11,7 +11,7 @@ import pytest
 
 from llm_manager import server
 from llm_manager.config_migrations import migrate_provider_models, migrate_provider_policies
-from llm_manager.runtime_store import SQLiteRuntimeStore
+from llm_manager.runtime_store import RUNTIME_SCHEMA_VERSION, SQLiteRuntimeStore
 
 
 def test_sqlite_store_imports_legacy_json_and_applies_numbered_migrations(tmp_path: Path):
@@ -19,7 +19,7 @@ def test_sqlite_store_imports_legacy_json_and_applies_numbered_migrations(tmp_pa
     legacy.write_text(json.dumps({"spend_logs": [{"amount_usd": 1.25}], "custom": {"kept": True}}))
     store = SQLiteRuntimeStore(tmp_path / "runtime.db", legacy_state_path=legacy)
 
-    assert store.schema_version() == 2
+    assert store.schema_version() == RUNTIME_SCHEMA_VERSION
     state = store.read_state({"spend_logs": [], "default": True})
     assert state["spend_logs"] == [{"amount_usd": 1.25}]
     assert state["custom"] == {"kept": True}
