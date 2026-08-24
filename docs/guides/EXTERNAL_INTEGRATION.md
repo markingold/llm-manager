@@ -271,3 +271,26 @@ curl -X POST "http://localhost:8101/providers/policies/rollback" \
 - Use async mode for larger matrices.
 - `compare-compact` includes provider/lane fields so mixed-candidate adjudication is explicit.
 - Evaluation summary includes `estimated_cost_total_usd` only when matching model pricing metadata exists in `config/provider_models.json`.
+
+## 7) Optional accelerator admission
+
+Projects that need exclusive GPU/RAM placement (especially Creative Studio image
+and video workers) may use `/resources/requests` and fenced leases. Ordinary
+routed text clients should not create resource requests themselves; the local
+slot/runtime integration handles its own lifecycle.
+
+Before submitting, check `/resources/control`. A `503` with
+`RESOURCE_MANAGER_DISABLED` is an intentional operator state and must not trigger
+an automatic enable attempt or a direct process kill. Clients should continue
+their documented static/manual fallback or leave the job queued in their own
+system.
+
+Resource clients must:
+
+- use a stable `client_id` plus `client_request_id` for idempotency
+- preserve their source job ID and exact workload revision/shape
+- obey the returned fencing token and heartbeat expiry
+- mark completion/failure/cancellation explicitly
+- never assume a timed-out request owns a GPU
+
+See [Resource Manager](RESOURCE_MANAGER.md) for lifecycle and failure examples.

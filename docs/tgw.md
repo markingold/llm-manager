@@ -1,67 +1,43 @@
-# TGW WebUI Standalone Plan
+# TextGen WebUI / TGW
 
-Last updated: 2026-07-22
-Status: Implemented
+TGW is the compatibility backend for slot serving and an optional independent
+WebUI/API. Slot launchers default to API-only. The standalone unit is separate so
+one-off testing does not redefine chat/intent/small lifecycle.
 
-## Goal
+## Detection and install
 
-Run TGW WebUI as a standalone utility service for one-off model conversations,
-independent from chat/intent/small slot lifecycle.
+The authoritative component ID is `textgen`. Setup verifies `server.py`, a usable
+Python runtime, and the catalog-pinned Git revision. A missing component can be
+installed from the pinned registry source; existing directories are never changed.
 
-## What changed
+After a managed install, review ownership and the packaged
+`llm-tgw-webui.service`, run `systemctl daemon-reload`, and enable it only if the
+standalone surface is desired.
 
-1. TGW WebUI is no longer controlled by chat backend selection.
-2. Slot launch path is explicitly decoupled from TGW WebUI:
-   - `run/engine_launcher.py` now forwards `--no-webui` by default.
-   - Slot services stay API-only unless intentionally launched with `--webui`.
-3. TGW WebUI has standalone service endpoints:
-	- `GET /engines/tgw-webui/status`
-	- `POST /engines/tgw-webui/{start|stop|restart}`
-	- `GET /engines/tgw-webui/logs`
-	- `POST /engines/tgw-webui/config`
-4. `/engines/status` now includes top-level `tgw_webui` state.
-5. Dashboard now has a dedicated TGW WebUI card with Start/Stop/Restart/Logs/Open actions.
+## Slot lane
 
-## Runtime model
+`run/launch_tgw.py` is invoked through `run/engine_launcher.py`. It receives the
+slot alias, API port, context limit, and bind host. Startup guardrails handle known
+stale TGW port owners and ExLlama extension locks within narrow identity/path
+boundaries.
 
-- Standalone service unit name is configurable via `SYSTEMD_TGW_WEBUI`.
-- Default unit fallback: `llm-tgw-webui.service`.
-- TGW WebUI launch URL defaults to `http://<host>:7860/` unless overridden.
-- Operator decision: this host intentionally keeps the standalone TGW WebUI
-  bound to `0.0.0.0` without authentication. Manager-controlled model slots
-  remain loopback-only. Treat port 7860 as a trusted-network service and do not
-  expose it directly to the public Internet.
+The readiness contract is `GET /v1/models`, and model switching verifies the
+expected served identity.
 
-## Authoritative systemd unit
+## Standalone controls
 
-The current project-checkout host source is
-`deploy/systemd/host/llm-tgw-webui.service`. It preserves the accepted public
-WebUI bind while using bounded `Restart=on-failure` supervision. Packaged engine
-slots use `deploy/systemd/llm-manager-engine@.service`.
+```bash
+curl -sS http://127.0.0.1:8101/engines/tgw-webui/status
+curl -sS -X POST http://127.0.0.1:8101/engines/tgw-webui/start
+curl -sS http://127.0.0.1:8101/engines/tgw-webui/logs
+```
 
-Notes:
-- Keep the TGW OpenAI API port separate from normal chat/intent/small lanes.
-- TGW WebUI itself uses `TGW_WEBUI_PORT` (default `7860`).
-- Point `SYSTEMD_TGW_WEBUI` to this service name if you use a different unit id.
-- If you launch through `run/engine_launcher.py`, pass `--webui` for standalone WebUI mode. Without it, launcher forces `--no-webui`.
+Configuration keys include `SYSTEMD_TGW_WEBUI`, `TGW_WEBUI_PORT`,
+`TGW_WEBUI_BIND_HOST`, and `TGW_WEBUI_PUBLIC_URL`.
 
-## Environment keys
+## Network policy
 
-- `TGW_WEBUI_ENABLED`
-- `TGW_WEBUI_PORT`
-- `TGW_WEBUI_BIND_HOST`
-- `TGW_WEBUI_PUBLIC_URL`
-
-Legacy `TGW_CHAT_WEBUI_*` keys are still accepted as fallback aliases.
-
-These keys apply when TGW is started in WebUI mode (`--webui` or legacy env fallback when not explicitly overridden). Slot launches through `run/engine_launcher.py` default to API-only (`--no-webui`).
-
-## Validation
-
-Smoke script:
-- `python run/tgw_webui_smoke.py`
-
-Coverage:
-1. `/engines/status` returns top-level `tgw_webui` payload.
-2. `/engines/tgw-webui/config` updates bind/port settings.
-3. `/engines/tgw-webui/{start|stop|restart}` service actions work.
+Clean-host assets bind standalone TGW to `127.0.0.1`. The current 2bananas host
+intentionally keeps its standalone TGW service on `0.0.0.0` without authentication.
+That exception should be protected by the host network/firewall and must not be
+treated as the default for other installations.

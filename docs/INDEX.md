@@ -1,35 +1,49 @@
-# LLM Manager Documentation Index
+# Documentation index
 
-Use this page to determine documentation authority.
+## Start here
 
-## Current operation and contracts
+- [README](../README.md) — architecture, safety defaults, quick start, and feature map
+- [Installation](guides/INSTALLATION.md) — clean-host install, bootstrap, optional components, and acceptance checks
+- [User guide](guides/USER_GUIDE.md) — dashboard and day-to-day workflows
+- [CLI/operator guide](CLI_GUIDE.md) — commands, systemd, diagnostics, and recovery
+- [Security](SECURITY.md) — trust boundary, secrets, paths, processes, and browser safety
 
-- [README](../README.md) — current architecture, deployment model, and quick start
-- [API](API.md) — canonical HTTP contract
-- [CLI Operations Guide](CLI_SYSOP_GUIDE.md) — canonical operator runbook
-- [Model Hosting](MODEL_HOSTING.md) — supported backend/format matrix
-- [External Integration](guides/EXTERNAL_INTEGRATION.md) — consumer onboarding
-- [Engine Layout Runbook](guides/RB-ENGINES-LAYOUT.md) — canonical engine/model filesystem layout
-- [2026-07-26 Foundation Review](reviews/2026-07-26-foundation-review.md) — latest
-  evidence-backed host and beta-readiness review
+## Product contracts
 
-## Current planning authority
+- [HTTP API](API.md) — canonical endpoint groups and examples
+- [Model hosting](MODEL_HOSTING.md) — backend/task/format matrix and selection rules
+- [Resource manager](guides/RESOURCE_MANAGER.md) — persistent OFF/ON control, scheduling, profiles, and Creative Studio behavior
+- [Evaluation](EVALUATION.md) — suite, scoring, judge, schedule, and promotion behavior
+- [External integration](guides/EXTERNAL_INTEGRATION.md) — routed inference and evaluation for client projects
+- [Logging](LOGGING.md) — structured logs and managed job logs
 
-- [Roadmap](plans/ROADMAP.md) — phased priorities
-- [Master Checklist](plans/CHECKLIST.md) — actionable backlog
-- [Design Decisions](plans/DESIGN_DECISIONS.md) — active architectural decisions
-- [Technology Watch](plans/TECH_WATCH.md) — optional future technologies
+## Engines and companions
 
-`plans/NEXT_PUSH.md` is retained as historical delivery notes. It is not the
-current backlog.
+- [Engine/model filesystem layout](guides/RB-ENGINES-LAYOUT.md)
+- [TGW](tgw.md)
+- [SillyTavern](sillytavern.md)
+- [OpenClaw operations](openclaw.md)
+- [OpenClaw ecosystem integration plan](openclaw_integration.md)
+- [Machine-wide manager design](model-manager.md) — detailed design authority and future invariants; implementation status is summarized at the top
 
-## Historical evidence
+## Planning authority
 
-- `reports/` contains dated test, model, and recovery evidence. Reports describe
-  the state at their timestamp and are not current service-health authority.
+- [Roadmap](plans/ROADMAP.md) — current delivered phases and remaining priorities
+- [Checklist](plans/CHECKLIST.md) — reviewable active backlog
+- [Design decisions](plans/DESIGN_DECISIONS.md)
+- [Technology watch](plans/TECH_WATCH.md)
+
+`plans/NEXT_PUSH.md` is a dated delivery log and next-review handoff, not a second
+roadmap. Detailed backend/conversion plans are retained as design history; their
+unchecked boxes are not authoritative unless copied into the current checklist.
+
+## Evidence and history
+
+- `reviews/` contains dated code/host reviews.
+- `reports/` contains dated test, recovery, evaluation, and model evidence.
 - `plans/retired/` contains completed or superseded plans.
-- `TODO/` contains dated workflow notes that have not yet been consolidated or
-  retired.
+- `TODO/` contains historical workflow notes awaiting retirement or promotion.
 
-When behavior changes, update the narrowest canonical document first, then the
-roadmap/checklist if priority or completion state changed.
+Current code/config/API behavior wins over a dated report. When behavior changes,
+update the narrowest canonical guide, this index if navigation changes, and the
+roadmap/checklist only when delivery status or priority changes.

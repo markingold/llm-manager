@@ -1,149 +1,96 @@
-<!--
-id: RB-ENGINES-LAYOUT
-version: 1.0
-last_updated: 2026-05-17
-title: Canonical /srv/2bananas/engines Layout And Migration Runbook
-purpose:
-  Define the source-of-truth filesystem layout for llm-manager engine and model
-  assets, then provide a safe migration and validation checklist.
--->
-# Canonical /srv/2bananas/engines Layout And Migration Runbook
+# Engine and model filesystem runbook
 
-## Purpose
+## Canonical roots
 
-Use this runbook to keep llm-manager as the control plane while engine installs,
-runtime paths, and model assets stay canonical under `/srv/2bananas/engines`.
+- control-plane source: `/srv/2bananas/projects/llm-manager`
+- engine/tool/app installs: `/srv/2bananas/engines`
+- model folders: `/srv/2bananas/engines/models`
+- packaged state: `/var/lib/llm-manager`
+- packaged config: `/etc/llm-manager`
 
-## Quick reference
+Host-specific units may set `SERVER_MODELS_DIR` to TGW's runtime-facing
+`user_data/models`. In that layout the actual model directories remain under the
+canonical models root and runtime aliases/links must resolve there.
 
-- llm-manager repo (control plane): `/srv/2bananas/projects/llm-manager`
-- canonical engines root: `/srv/2bananas/engines`
-- canonical shared model storage: `/srv/2bananas/engines/models`
-- effective runtime model directory: `/srv/2bananas/engines/text-generation-webui/user_data/models`
-- active slot symlinks:
-  - `/srv/2bananas/engines/text-generation-webui/user_data/models/chat_active_model`
-  - `/srv/2bananas/engines/text-generation-webui/user_data/models/intent_active_model`
-  - `/srv/2bananas/engines/text-generation-webui/user_data/models/small_active_model`
-- systemd slot units: `/etc/systemd/system/llm-a.service`, `/etc/systemd/system/llm-b.service`, `/etc/systemd/system/llm-c.service`
-- API unit: `/etc/systemd/system/llm-manager-api.service`
-
-## Canonical layout
+## Layout
 
 ```text
 /srv/2bananas/engines/
-  models/                                # source-of-truth model storage
-  text-generation-webui/
-    user_data/models/                    # runtime-facing model dir for slot links
-      chat_active_model -> /srv/2bananas/engines/models/<model_dir>
-      intent_active_model -> /srv/2bananas/engines/models/<model_dir>
-      small_active_model -> /srv/2bananas/engines/models/<model_dir>
-  exllamav2/                             # optional source/toolchain checkout
-  vllm-env/                              # optional backend-specific venv
-  <other backend assets>/                # optional, still under /srv/2bananas/engines
+  models/
+    <one-folder-per-model>/
+    chat_active_model -> <model>
+    intent_active_model -> <model>
+    small_active_model -> <model>
+    embed_active_model -> <model>
+  .llm-manager-staging/          incomplete managed component work
+  .llm-manager-components/       immutable managed component versions
+  llama.cpp-src -> .llm-manager-components/...
+  vllm-env -> .llm-manager-components/...
+  text-generation-webui -> .llm-manager-components/...
+  tabbyapi-src -> .llm-manager-components/...
+  SillyTavern -> .llm-manager-components/...
+  openclaw -> .llm-manager-components/...
+  exllamav2 -> .llm-manager-components/...
+  exllamav3 -> .llm-manager-components/...
 ```
 
-Policy:
+Existing operator-owned directories do not need conversion to managed symlinks.
+The catalog detects them and the installer refuses to overwrite them.
 
-- Keep large engine installs and model weight stores under `/srv/2bananas/engines`.
-- Keep llm-manager repo focused on API, router logic, metadata/state, and UI.
-- Do not create a second unmanaged model-weight store under the llm-manager repo.
+## Ownership
 
-## Migration procedure
+Engine/model roots must be writable by the service account only where the Setup
+installer/downloader is authorized. Prefer an operator group and setgid directory;
+never use world-writable permissions. Secrets and logs/state use separate private
+directories.
 
-### 1) Preflight inventory
+## Migration
+
+1. Turn the resource manager OFF.
+2. Inventory services, port owners, GPU processes, source directories, model
+   folders, and active symlink targets.
+3. Stop only the lane being migrated.
+4. Copy model data with metadata preserved; compare size/file counts or hashes.
+5. Use `/models/load` to create/switch the canonical alias instead of editing a
+   live link by hand.
+6. Start and verify the exact model readiness before migrating another lane.
+7. Keep the old source until acceptance and backup are complete.
+
+Read-only preflight:
 
 ```bash
-sudo systemctl status llm-a llm-b llm-c llm-manager-api --no-pager
-ls -la /srv/2bananas/engines
-ls -la /srv/2bananas/engines/text-generation-webui/user_data/models
+curl -sS http://127.0.0.1:8101/resources/control
+curl -sS http://127.0.0.1:8101/components
+curl -sS http://127.0.0.1:8101/models
+curl -sS http://127.0.0.1:8101/engines/status
+nvidia-smi
+find /srv/2bananas/engines/models -maxdepth 1 -mindepth 1 -printf '%f -> %l\n'
 ```
 
-### 2) Confirm unit wiring points at launcher wrappers
+Unit wiring:
 
 ```bash
-sudo systemctl cat llm-a llm-b llm-c | rg 'ExecStart|WorkingDirectory'
-sudo systemctl cat llm-manager-api | rg 'SERVER_MODELS_DIR|MODELS_DIR|SYSTEMD_LLM_'
+systemctl cat llm-manager-api.service | rg 'LLM_MANAGER|SERVER_MODELS|SYSTEMD_'
+systemctl cat llm-a.service llm-b.service llm-c.service llm-embed.service | rg 'ExecStart|WorkingDirectory|EnvironmentFile'
 ```
 
-Expected:
+## Managed staging recovery
 
-- slot units launch through `run/engine_launcher.py`
-- API unit sets `SERVER_MODELS_DIR` and `MODELS_DIR` to runtime models directory under `/srv/2bananas/engines/text-generation-webui/user_data/models`
-
-### 3) Stage canonical shared model storage
-
-If models already live under `/srv/2bananas/engines/models`, skip this step.
-
-```bash
-sudo mkdir -p /srv/2bananas/engines/models
-# Replace <OLD_MODEL_STORE> with current non-canonical source path
-sudo rsync -a --info=progress2 <OLD_MODEL_STORE>/ /srv/2bananas/engines/models/
-```
-
-### 4) Repoint slot symlinks to canonical model targets
-
-Preferred path is API-managed switching:
-
-```bash
-curl -X POST http://localhost:8101/switch \
-  -H 'Content-Type: application/json' \
-  -d '{"mode":"chat","model_dir":"<model_dir>","bounce":true}' | python3 -m json.tool
-```
-
-Verify links:
-
-```bash
-readlink -f /srv/2bananas/engines/text-generation-webui/user_data/models/chat_active_model
-readlink -f /srv/2bananas/engines/text-generation-webui/user_data/models/intent_active_model
-readlink -f /srv/2bananas/engines/text-generation-webui/user_data/models/small_active_model
-```
-
-Each target should resolve under `/srv/2bananas/engines/models`.
-
-### 5) Restart and validate sequentially
-
-```bash
-sudo systemctl restart llm-manager-api
-sudo systemctl restart llm-a
-curl "http://localhost:8101/test-chat?q=layout-check" | python3 -m json.tool
-
-sudo systemctl restart llm-b
-curl "http://localhost:8101/test-intent?q=layout-check" | python3 -m json.tool
-
-sudo systemctl restart llm-c
-curl "http://localhost:8101/test-util?q=layout-check" | python3 -m json.tool
-```
-
-### 6) Final contract checks
-
-```bash
-curl http://localhost:8101/models | python3 -m json.tool
-curl http://localhost:8101/engines/status | python3 -m json.tool
-```
-
-Confirm:
-
-- active models match intended slot symlinks
-- slot endpoints and slot backends resolve as expected
-- no duplicate runtime model storage outside `/srv/2bananas/engines`
+`GET /component-jobs` is authoritative. After an API restart, unfinished jobs are
+`interrupted` and can be reviewed/retried. Do not delete a staging directory while
+a queued/running/cancelling record exists. Version directories without stable
+links are not active and may be reviewed manually.
 
 ## Verification checklist
 
-- [ ] slot units use `run/engine_launcher.py`
-- [ ] API unit points `SERVER_MODELS_DIR` and `MODELS_DIR` to `/srv/2bananas/engines/text-generation-webui/user_data/models`
-- [ ] active slot symlinks resolve to `/srv/2bananas/engines/models/*`
-- [ ] `/models` and `/engines/status` agree on active slot state
-- [ ] chat, intent, and small probe endpoints pass after sequential restarts
+- [ ] `llm-manager-deploy doctor` passes
+- [ ] component registry and detected roots match the intended host
+- [ ] each active alias resolves within the configured models root
+- [ ] only installed/available programs appear in Operations/backend choices
+- [ ] slot backend and model format/capability agree
+- [ ] exact model readiness succeeds after sequential start
+- [ ] Setup job paths and state/log directories have restrictive ownership
+- [ ] no duplicate unmanaged weight store remains after backup/acceptance
 
-## Pitfalls
-
-- Editing symlinks manually while operators are also switching via API can cause drift.
-- Restarting all lanes simultaneously during migration can hide slot-specific issues.
-- Copying model directories without preserving symlink targets can break active slot links.
-
-## Related
-
-- `docs/plans/BACKEND_ARCHITECTURE_PLAN.md`
-- `docs/CLI_SYSOP_GUIDE.md`
-- `docs/API.md`
-- `docs/plans/NEXT_PUSH.md`
+Related: [Installation](INSTALLATION.md), [CLI guide](../CLI_GUIDE.md),
+[Model hosting](../MODEL_HOSTING.md), and [Security](../SECURITY.md).

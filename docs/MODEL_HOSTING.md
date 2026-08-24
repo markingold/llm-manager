@@ -1,67 +1,96 @@
-# Model hosting backends
+# Model hosting
 
-Last reviewed: 2026-07-22
+The versioned component registry is the runtime authority for installed software,
+supported formats/tasks, launch commands, readiness endpoints, and served-model
+identity rules. `GET /components` reports what is actually usable on this host;
+`GET /backends` provides backend-specific diagnostics.
 
-LLM Manager is a control plane. It does not run inference itself; each local
-slot starts one inference server and exposes its OpenAI-compatible HTTP API.
+## Integrated local backends
 
-## Integrated backends
+| Backend | Primary formats | Tasks | Readiness | Status notes |
+|---|---|---|---|---|
+| llama.cpp | GGUF | chat, completions | `GET /v1/models` | First-class direct `llama-server`; good for portable quantized models |
+| vLLM | Transformers, AWQ, GPTQ, LoRA | chat, completions, embeddings, classification, reranking | `GET /v1/models` | Preferred high-throughput and embedding lane; per-slot GPU memory and tensor parallel controls |
+| TGW | EXL3, GGUF, Transformers | chat, completions | `GET /v1/models` | Compatibility/UI lane; API-only slot launchers and optional standalone WebUI/API |
+| TabbyAPI | EXL2, EXL3 | chat, completions | `GET /v1/model` | Experimental; exact upstream revision is pinned and its command/config must be explicit |
 
-| Backend | Best use here | Formats accepted by the manager | Current host |
-|---|---|---|---|
-| TabbyAPI | Low-latency NVIDIA serving for ExLlama quants | EXL2, EXL3 on the pinned host revision | Working on chat `:8500` |
-| text-generation-webui (TGW) | Interactive workbench and broad fallback | GGUF, EXL3, standard Transformers | Working; standalone WebUI/API also running |
-| vLLM | Throughput-oriented serving, embeddings, LoRA, AWQ/GPTQ and standard HF models | Transformers, AWQ, GPTQ, managed PEFT adapters | Working; pinned BGE embedding lane on `:8503` |
-| llama.cpp server | Lean GGUF serving with explicit GPU offload and OpenAI compatibility | GGUF | Integrated and live-smoke-tested with Qwen3.5 4B |
+Capabilities fail closed. A model is listed for a slot only when inspection finds
+the required capability and at least one currently available backend supports its
+format and task. This is why an empty intent or embedding dropdown can indicate a
+backend/metadata problem rather than a browser bug.
 
-TabbyAPI is a specialized server, not merely a TGW loader. The installed May
-2026 revision successfully serves EXL2. It is locked in
-`config/backend-pins.json` at commit
-`857f9e21dde2b7f10551ed5c5b9845e129b41e6a`; startup fails if the checkout no
-longer matches. Current upstream `main` removed EXL2, so upgrades must first
-move the lane to upstream's preserved EXL2 branch and be regression-tested.
-TGW remains the interactive workbench. Direct llama.cpp is the preferred
-production GGUF path, while vLLM owns batching, embeddings, and managed LoRA.
+## Slot intent
 
-The compatibility matrix intentionally fails closed. In particular, current
-TGW releases no longer expose an ExLlamaV2 loader. A PEFT/LoRA adapter is
-advertised only when `base_model_name_or_path` resolves to a real checkpoint
-inside the managed models root; vLLM then launches the base with the named
-adapter and readiness must report that adapter identity.
+| Slot | Default port | Required capability | Typical backend |
+|---|---:|---|---|
+| chat | 8500 | chat | llama.cpp, TGW, or vLLM |
+| intent | 8501 | chat/classification workload | small local backend; intentionally empty is valid |
+| small | 8502 | chat | inexpensive local model |
+| embed | 8503 | embeddings | vLLM with a real embedding checkpoint |
 
-The local embedding checkpoint is `BAAI/bge-small-en-v1.5`, pinned at revision
-`5c38ec7c405ec4b44b94cc5a9bb96e735b38267a`. It produces 384-dimensional
-vectors, uses a 512-token context, and runs as `llm-embed.service` on GPU 1
-with `--runner pooling` and a `0.20` vLLM memory-utilization ceiling.
+Slot backend, GPU device, context length, llama.cpp parallelism/fit behavior, vLLM
+GPU utilization, and tensor-parallel settings are explicit configuration—not
+inferred from a directory name alone.
+
+## Model lifecycle
+
+Switch/load is transactional:
+
+1. validate model path, inspected capability, backend compatibility, and backend availability
+2. stage the active symlink and slot runtime settings
+3. perform native lifecycle or restart the slot
+4. poll the backend readiness contract
+5. verify the exact expected served-model identity
+6. commit, or restore the prior link/config/runtime and verify rollback
+
+Native Tabby loading is used only when configured and selected. vLLM LoRA serving
+requires a real base-model-aware adapter definition. Adapter directories are not
+exposed as standalone models without that lifecycle metadata.
+
+## GPU placement
+
+Single-card slots use their configured device. vLLM supports
+`gpu_memory_utilization` and `tensor_parallel_size`; llama.cpp supports GPU layer,
+parallel, and tensor-split controls. A multi-GPU placement is not automatically
+better: it consumes both lanes and is used only for models/profiles that need it.
+
+The optional resource manager can coordinate these runtimes with Creative Studio,
+but it is OFF by default. Static slot configuration continues to work while it is
+off.
+
+## Optional companion services
+
+Standalone TGW, SillyTavern, and OpenClaw are not inference backends for slot
+selection. They appear in Operations only when detected as installed. Systemd
+configuration is separately required before lifecycle buttons are enabled.
 
 ## Other viable servers
 
-| Server | Why consider it | Cost / reason to defer |
-|---|---|---|
-| SGLang | High-throughput language/multimodal serving, structured generation, prefix caching, broad accelerator support | Overlaps vLLM; install only after a representative benchmark shows a material benefit |
-| TensorRT-LLM | NVIDIA-specific optimized engines, in-flight batching and quantization | More engine-build/deployment complexity; best for stable, high-volume model fleets |
-| Ollama | Very simple downloads and local model lifecycle with partial OpenAI compatibility | Duplicates LLM Manager's catalog/lifecycle and offers less explicit runtime control |
-| Hugging Face TGI / LocalAI | Mature serving alternatives for particular deployments | Additional operational surface without covering a current gap better than vLLM + llama.cpp |
+SGLang, TensorRT-LLM, and raw Transformers could become future catalog backends,
+but they are not currently integrated and therefore must not appear in routing or
+dashboard choices. A new backend requires authoritative format/task metadata,
+launcher, readiness parser, served identity verification, availability probe,
+clean-host assets, and integration tests before it is selectable.
 
-## Recommended layout for this machine
+## Filesystem layout
 
-This host has two RTX 3090 24 GB GPUs:
+The default root is `/srv/2bananas/engines`:
 
-1. Keep TabbyAPI for EXL2/EXL3 chat models.
-2. Keep standalone TGW for interactive testing; it intentionally remains bound
-   to `0.0.0.0` without authentication by operator decision.
-3. Use direct llama.cpp for GGUF production slots.
-4. Keep the BGE embedding lane on vLLM and use vLLM for standard Hugging Face,
-   AWQ, GPTQ, and resolvable PEFT adapters.
-5. Benchmark SGLang against vLLM before installing it. Defer TensorRT-LLM and
-   Ollama unless a concrete workload requires them.
+```text
+models/                         one directory per model
+chat_active_model -> models/X   stable slot alias
+intent_active_model -> models/Y
+small_active_model -> models/Z
+embed_active_model -> models/E
+.llm-manager-staging/           incomplete managed work
+.llm-manager-components/        immutable managed component versions
+llama.cpp-src -> ...             stable component link
+vllm-env -> ...
+text-generation-webui -> ...
+tabbyapi-src -> ...
+SillyTavern -> ...
+openclaw -> ...
+```
 
-Upstream references:
-
-- [TextGen (formerly text-generation-webui)](https://github.com/oobabooga/textgen)
-- [TabbyAPI](https://github.com/theroyallab/tabbyAPI)
-- [vLLM OpenAI-compatible server](https://docs.vllm.ai/en/stable/serving/openai_compatible_server/)
-- [llama.cpp server](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)
-- [SGLang](https://github.com/sgl-project/sglang)
-- [TensorRT-LLM](https://docs.nvidia.com/tensorrt-llm/)
-- [Ollama OpenAI compatibility](https://docs.ollama.com/api/openai-compatibility)
+See [Engine layout runbook](guides/RB-ENGINES-LAYOUT.md) for migration and
+ownership checks.

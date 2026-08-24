@@ -1,5 +1,11 @@
 # LLM Manager - Local Backend Architecture Plan
 
+> Historical design note. Direct llama.cpp, vLLM, TGW, pinned TabbyAPI, the
+> version-aware component/backend registry, exact-model readiness, GPU controls,
+> and LoRA lifecycle have since been implemented. Use
+> [MODEL_HOSTING.md](../MODEL_HOSTING.md) and [ROADMAP.md](ROADMAP.md) for current
+> behavior and backlog; unchecked suggestions below are not current commitments.
+
 > Split from former `docs/engine-ideas.md` on 2026-03-29
 
 ## Executive Summary

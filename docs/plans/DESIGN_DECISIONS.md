@@ -21,14 +21,18 @@
 | 13 | Static engine configuration failures use exit 78 and are not automatically restarted; temporary/runtime failures retain bounded recovery. | The July 26 chat incident reached 4,027 restarts because supervision could not distinguish configuration from runtime failure. | 2026-07-26 | Active |
 | 14 | `/health` is liveness, `/ready` is routed-capability readiness, and `/engines/status` is per-unit operational detail. | Consumers need stable additive semantics for local outage and remote fallback. | 2026-07-26 | Active |
 | 15 | SQLite is the runtime-state authority; exact installed units require checked-in sources. | Durable recovery and reproducible deployment are foundation requirements. | 2026-07-26 | Active |
+| 16 | Machine-wide resource automation is persistently OFF by default and disabling it is non-destructive. | Manual projects need a reliable kill switch; stopping automation must not unload active work. | 2026-08-23 | Active |
+| 17 | A versioned component registry is the authority for availability, capabilities, launch/readiness contracts, and install pins. | Duplicated backend rules and phantom UI choices caused drift and failed-open behavior. | 2026-08-23 | Active |
+| 18 | Managed setup is allowlisted, immutable, staged, and no-overwrite; service activation/update/removal remain operator actions. | The unauthenticated local API must not become an arbitrary command or destructive package manager. | 2026-08-23 | Active |
+| 19 | Missing or incompatible software fails closed and is visible in Setup rather than Operations. | Users need discoverable installation options without implying an unavailable engine can run. | 2026-08-23 | Active |
 
 ## Open Questions
-- How should evaluation report scoring be performed initially: human review only, secondary-LLM adjudication, or both?
 - How should per-project routing policy overrides be authenticated and authorized?
 - Should inference-only router access and privileged lifecycle/governance access
   use separate Apache locations, API roles, or both?
 - Which SQLite backup/integrity/restore procedure should become the host standard?
 - When can the 30% coverage floor be raised without encouraging low-value tests?
+- Which managed component update/rollback design can preserve the current no-overwrite safety invariant?
 
 ## Conflicts To Resolve
 - The plan prefers TabbyAPI for the ExLlama lane, but it also notes that EXL3 should not yet be treated as the best path for LoRA-heavy workflows because ExLlamaV3 LoRA support is still a caution area. The boundary between inference-only EXL3 support and LoRA-capable operational paths should be made explicit in the first design pass.
