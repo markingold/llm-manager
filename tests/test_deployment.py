@@ -19,13 +19,16 @@ def test_source_deployment_assets_pass_doctor_and_bootstrap(tmp_path: Path):
     bootstrapped = deployment.bootstrap(source_root, home, config_dir, web_dir, systemd_dir, sudoers_dir, run_dir)
     assert bootstrapped["ok"] is True
     assert (config_dir / "provider_models.json").exists()
+    assert (config_dir / "resource_registry.json").exists()
     assert (web_dir / "index.html").exists()
     assert (home / "run/state").is_dir()
     assert (home / "secrets").stat().st_mode & 0o777 == 0o700
     assert (systemd_dir / "llm-manager-api.service").exists()
+    assert (systemd_dir / "llm-dual.service").exists()
     assert (sudoers_dir / "llm-manager").stat().st_mode & 0o777 == 0o440
     assert (run_dir / "engine_launcher.py").stat().st_mode & 0o777 == 0o755
     assert (run_dir / "launch_llamacpp.py").stat().st_mode & 0o777 == 0o755
+    assert (run_dir / "launch_sillytavern.py").stat().st_mode & 0o777 == 0o755
     assert (config_dir / "backend-pins.json").exists()
 
     (web_dir / "index.html").write_text("operator-owned")

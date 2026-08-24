@@ -1,0 +1,32 @@
+[Unit]
+Description=LLM OpenClaw agent gateway
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=nova
+WorkingDirectory=/srv/2bananas/engines/openclaw
+Environment=NODE_ENV=production
+Environment=OPENCLAW_STATE_DIR=/srv/2bananas/engines/openclaw-data
+Environment=OPENCLAW_CONFIG_PATH=/srv/2bananas/engines/openclaw-data/openclaw.json
+ExecStart=/home/nova/.nvm/versions/node/v24.15.0/bin/node /srv/2bananas/engines/openclaw/openclaw.mjs gateway run --port 18789 --bind loopback
+Restart=on-failure
+RestartPreventExitStatus=78
+RestartSec=5
+TimeoutStartSec=60
+TimeoutStopSec=30
+SuccessExitStatus=0 143
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/srv/2bananas/engines/openclaw-data
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

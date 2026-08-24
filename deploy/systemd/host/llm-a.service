@@ -13,7 +13,7 @@ Environment=HF_HUB_DISABLE_TELEMETRY=1
 Environment=GRADIO_ANALYTICS_ENABLED=False
 Environment=CUDA_VISIBLE_DEVICES=0
 Environment=LLM_MANAGER_HOME=/srv/2bananas/projects/llm-manager
-ExecStart=/srv/2bananas/engines/text-generation-webui/venv/bin/python /srv/2bananas/projects/llm-manager/run/engine_launcher.py --api-port 8500 --model chat_active_model --max-seq-len 16384
+ExecStart=/srv/2bananas/engines/text-generation-webui/venv/bin/python /srv/2bananas/projects/llm-manager/run/engine_launcher.py --api-port 8500 --model chat_active_model --max-seq-len 8192
 Restart=on-failure
 RestartPreventExitStatus=78
 RestartSec=10

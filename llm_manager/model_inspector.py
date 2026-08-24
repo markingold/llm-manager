@@ -8,6 +8,7 @@ import json
 import os
 import pathlib
 import re
+import struct
 import subprocess
 from typing import Optional
 
@@ -48,6 +49,124 @@ def _read_json(path: pathlib.Path) -> Optional[dict]:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return None
+
+
+_GGUF_FIXED_VALUE_SIZES = {
+    0: 1,   # uint8
+    1: 1,   # int8
+    2: 2,   # uint16
+    3: 2,   # int16
+    4: 4,   # uint32
+    5: 4,   # int32
+    6: 4,   # float32
+    7: 1,   # bool
+    10: 8,  # uint64
+    11: 8,  # int64
+    12: 8,  # float64
+}
+
+
+def _gguf_read_exact(handle, size: int) -> bytes:
+    data = handle.read(size)
+    if len(data) != size:
+        raise EOFError("truncated GGUF metadata")
+    return data
+
+
+def _gguf_read_string(handle) -> str:
+    length = struct.unpack("<Q", _gguf_read_exact(handle, 8))[0]
+    if length > 16 * 1024 * 1024:
+        raise ValueError("GGUF metadata string is unreasonably large")
+    return _gguf_read_exact(handle, length).decode("utf-8", errors="replace")
+
+
+def _gguf_skip_value(handle, value_type: int, count: int = 1) -> None:
+    fixed_size = _GGUF_FIXED_VALUE_SIZES.get(value_type)
+    if fixed_size is not None:
+        handle.seek(fixed_size * count, os.SEEK_CUR)
+        return
+    if value_type == 8:  # string
+        for _ in range(count):
+            length = struct.unpack("<Q", _gguf_read_exact(handle, 8))[0]
+            handle.seek(length, os.SEEK_CUR)
+        return
+    if value_type == 9:  # array
+        element_type = struct.unpack("<I", _gguf_read_exact(handle, 4))[0]
+        element_count = struct.unpack("<Q", _gguf_read_exact(handle, 8))[0]
+        _gguf_skip_value(handle, element_type, element_count)
+        return
+    raise ValueError(f"unsupported GGUF metadata value type: {value_type}")
+
+
+def _gguf_read_integer(handle, value_type: int) -> int | None:
+    formats = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 10: "<Q", 11: "<q"}
+    fmt = formats.get(value_type)
+    if fmt is None:
+        _gguf_skip_value(handle, value_type)
+        return None
+    return int(struct.unpack(fmt, _gguf_read_exact(handle, struct.calcsize(fmt)))[0])
+
+
+def _gguf_context_length(model_path: pathlib.Path) -> int | None:
+    """Read the advertised context from a GGUF header without loading tensor data."""
+    candidates = sorted(path for path in model_path.iterdir() if path.is_file() and path.suffix.lower() == ".gguf")
+    if len(candidates) != 1:
+        return None
+    try:
+        with candidates[0].open("rb") as handle:
+            if _gguf_read_exact(handle, 4) != b"GGUF":
+                return None
+            version = struct.unpack("<I", _gguf_read_exact(handle, 4))[0]
+            if version not in {2, 3}:
+                return None
+            _gguf_read_exact(handle, 8)  # tensor count
+            metadata_count = struct.unpack("<Q", _gguf_read_exact(handle, 8))[0]
+            if metadata_count > 100_000:
+                return None
+            for _ in range(metadata_count):
+                key = _gguf_read_string(handle)
+                value_type = struct.unpack("<I", _gguf_read_exact(handle, 4))[0]
+                if key.endswith(".context_length"):
+                    value = _gguf_read_integer(handle, value_type)
+                    return value if value and value > 0 else None
+                _gguf_skip_value(handle, value_type)
+    except (OSError, EOFError, ValueError, struct.error):
+        return None
+    return None
+
+
+def detect_native_context_length(model_path: pathlib.Path, kind: str) -> int | None:
+    if kind == "gguf":
+        return _gguf_context_length(model_path)
+
+    config = _read_json(model_path / "config.json") or {}
+    text_config = config.get("text_config", {}) if isinstance(config.get("text_config"), dict) else {}
+    for source in (text_config, config):
+        for key in ("max_position_embeddings", "max_seq_len", "max_sequence_length", "model_max_length"):
+            try:
+                value = int(source.get(key, 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                return value
+    return None
+
+
+def recommended_context_length(model_name: str, model_path: pathlib.Path, kind: str, native: int | None) -> int:
+    sidecar = _read_json(model_path / "llm-manager.json") or {}
+    llama_section = sidecar.get("llamacpp", {}) if isinstance(sidecar.get("llamacpp"), dict) else {}
+    raw_override = sidecar.get("recommended_context_length", llama_section.get("recommended_context_length"))
+    try:
+        override = int(raw_override or 0)
+    except (TypeError, ValueError):
+        override = 0
+    if override > 0:
+        return override
+    if str(model_name).strip().lower() == "cydonia-24b-v4zg-q4_k_m".lower():
+        return 32768
+    if native and native > 0:
+        return min(int(native), 32768)
+    return 8192
 
 
 def resolve_lora_base_path(model_path: pathlib.Path, models_dir: pathlib.Path | None = None) -> pathlib.Path | None:
@@ -96,18 +215,15 @@ def detect_kind(model_path: pathlib.Path) -> str:
     if (model_path / "adapter_config.json").exists():
         return "lora"
 
-    # --- Check config.json for quant method ---
+    # --- Check config.json for quant method / modality ---
     config = _read_json(model_path / "config.json")
     if config:
-        # Vision-capable checkpoints are currently treated as multimodal lanes.
-        if any(
-            key in config
-            for key in ("vision_config", "image_token_id", "video_token_id", "vision_start_token_id", "vision_end_token_id")
-        ):
-            return "multimodal"
-
         qc = config.get("quantization_config", {})
         quant_method = qc.get("quant_method", "").lower()
+        # Quantization format is authoritative for serving compatibility. Some
+        # EXL3 checkpoints also contain a vision tower; both ExLlamaV3-backed
+        # runtimes can load those models, so they must not fall into the generic
+        # unsupported multimodal lane.
         if quant_method in {"exl2", "exllamav2"}:
             return "exl2"
         if quant_method in {"exl3", "exllamav3"}:
@@ -116,6 +232,14 @@ def detect_kind(model_path: pathlib.Path) -> str:
             return "awq"
         if quant_method in ("gptq", "auto-gptq"):
             return "gptq"
+
+        # Other vision-capable checkpoints are currently treated as
+        # multimodal lanes until a compatible local backend is registered.
+        if any(
+            key in config
+            for key in ("vision_config", "image_token_id", "video_token_id", "vision_start_token_id", "vision_end_token_id")
+        ):
+            return "multimodal"
 
     # --- Name-based hints ---
     if re.search(r"(?i)[-_]awq", name_lower):
@@ -194,7 +318,13 @@ def detect_capabilities(model_path: pathlib.Path, kind: str) -> list[str]:
     if kind == "lora":
         return ["chat", "completions"] if resolve_lora_base_path(model_path) is not None else []
     if kind in {"exl2", "exl3", "gguf", "awq", "gptq", "transformers"}:
-        return ["chat", "completions"]
+        capabilities = ["chat", "completions"]
+        if kind in {"exl2", "exl3"} and any(
+            key in config
+            for key in ("vision_config", "image_token_id", "video_token_id", "vision_start_token_id", "vision_end_token_id")
+        ):
+            capabilities.append("vision")
+        return capabilities
     return []
 
 
@@ -320,9 +450,9 @@ def estimate_vram_mb(model_path: pathlib.Path, kind: str, bpw: Optional[float]) 
 # Main inspect function
 # ---------------------------------------------------------------------------
 
-def inspect_one(model_name: str) -> dict:
+def inspect_one(model_name: str, base_dir: str | pathlib.Path | None = None) -> dict:
     """Full inspection of a single model directory."""
-    base = pathlib.Path(MODELS_DIR).resolve()
+    base = pathlib.Path(base_dir or MODELS_DIR).resolve()
     requested = pathlib.Path(str(model_name))
     model_path = requested.resolve() if requested.is_absolute() else (base / requested).resolve()
     try:
@@ -346,6 +476,8 @@ def inspect_one(model_name: str) -> dict:
             "dtype": None,
             "chat_template_mode": "auto",
             "chat_template_raw": None,
+            "native_context_length": None,
+            "recommended_context_length": 8192,
             "vram_estimate_mb": None,
             "tgw_args": [],
         }
@@ -376,6 +508,8 @@ def inspect_one(model_name: str) -> dict:
     dtype = detect_dtype(model_path, kind)
     tpl_mode, tpl_raw = guess_chat_template(model_name, model_path)
     vram = estimate_vram_mb(model_path, kind, bpw)
+    native_context = detect_native_context_length(model_path, kind)
+    recommended_context = recommended_context_length(model_name, model_path, kind, native_context)
 
     # Build recommended TGW args
     tgw_args = []
@@ -408,6 +542,8 @@ def inspect_one(model_name: str) -> dict:
         "dtype": dtype,
         "chat_template_mode": tpl_mode,
         "chat_template_raw": tpl_raw,
+        "native_context_length": native_context,
+        "recommended_context_length": recommended_context,
         "vram_estimate_mb": vram,
         "tgw_args": tgw_args,
     }

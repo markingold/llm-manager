@@ -33,14 +33,16 @@ def test_model_switch_rolls_back_link_and_backend_on_restart_failure(monkeypatch
     link = server.MODELS_DIR / "chat_active_model"
     link.symlink_to(old, target_is_directory=True)
     server.write_slot_backends({"chat": "tgw", "intent": "tgw", "small": "tgw"})
+    server.write_slot_gpu_assignments({"chat": 0, "intent": 0, "small": 0})
     monkeypatch.setattr(server, "inspect_one", lambda _: _inspection())
     monkeypatch.setattr(server, "_bounce_engine", lambda _: (_ for _ in ()).throw(HTTPException(502, "restart failed")))
 
     with pytest.raises(HTTPException) as exc:
-        server.switch_model("chat", "new", bounce=True, backend="tgw", require_loaded=True)
+        server.switch_model("chat", "new", bounce=True, backend="tgw", require_loaded=True, gpu_device=1)
     assert exc.value.status_code == 502
     assert link.resolve() == old.resolve()
     assert server.read_slot_backends()["chat"] == "tgw"
+    assert server.read_slot_gpu_assignments()["chat"] == 0
 
 
 def test_model_load_cannot_report_success_when_nothing_was_loaded(monkeypatch: pytest.MonkeyPatch):

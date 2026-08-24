@@ -10,6 +10,9 @@ Install mapping:
 - `llm-b.service` -> `/etc/systemd/system/llm-b.service`
 - `llm-c.service` -> `/etc/systemd/system/llm-c.service`
 - `llm-tgw-webui.service` -> `/etc/systemd/system/llm-tgw-webui.service`
+- `llm-sillytavern.service` -> `/etc/systemd/system/llm-sillytavern.service`
+- `llm-openclaw.service` -> `/etc/systemd/system/llm-openclaw.service`
+- `llm-manager-api.service.d/openclaw.conf` -> `/etc/systemd/system/llm-manager-api.service.d/openclaw.conf`
 - each `*.service.d/resources.conf` -> the matching systemd drop-in
 
 `llm-embed.service` and `llm-manager-api.project.service` live one directory up.

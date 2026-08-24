@@ -21,6 +21,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 RUNTIME_HOME = pathlib.Path(os.getenv("LLM_MANAGER_HOME", str(ROOT)))
 STATE_DIR = pathlib.Path(os.getenv("LLM_MANAGER_STATE_DIR", str(RUNTIME_HOME / "run" / "state")))
 SLOT_BACKENDS_PATH = STATE_DIR / "slot_backends.json"
+SLOT_RUNTIME_SETTINGS_PATH = STATE_DIR / "slot_runtime_settings.json"
+SLOT_GPU_ASSIGNMENTS_PATH = STATE_DIR / "slot_gpu_assignments.json"
 MODELS_DIR = os.getenv(
     "SERVER_MODELS_DIR",
     os.getenv("MODELS_DIR", "/srv/2bananas/engines/models"),
@@ -42,6 +44,9 @@ MODEL_TO_MODE = {
 }
 EX_TEMPFAIL = 75
 EX_CONFIG = 78
+MIN_RUNTIME_CONTEXT = 512
+MAX_RUNTIME_CONTEXT = 2_097_152
+ALLOWED_LLAMA_CPP_PARALLEL = {1, 2, 4, 8}
 
 sys.path.insert(0, str(ROOT))
 try:
@@ -109,6 +114,53 @@ def _read_slot_backends() -> dict[str, str]:
         if backend in SUPPORTED_BACKENDS:
             data[mode] = backend
     return data
+
+
+def _read_state_object(path: pathlib.Path) -> dict:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _runtime_settings_for_mode(mode: str) -> dict:
+    """Read only validated launcher settings from the persisted slot state."""
+    mode_key = _normalize_mode(mode)
+    slots = _read_state_object(SLOT_RUNTIME_SETTINGS_PATH).get("slots", {})
+    raw = slots.get(mode_key, {}) if isinstance(slots, dict) else {}
+    if not isinstance(raw, dict):
+        return {}
+    settings: dict[str, int | str] = {}
+    try:
+        max_seq_len = int(raw.get("max_seq_len"))
+    except (TypeError, ValueError):
+        max_seq_len = 0
+    if MIN_RUNTIME_CONTEXT <= max_seq_len <= MAX_RUNTIME_CONTEXT:
+        settings["max_seq_len"] = max_seq_len
+    try:
+        parallel = int(raw.get("llama_cpp_parallel"))
+    except (TypeError, ValueError):
+        parallel = 0
+    if parallel in ALLOWED_LLAMA_CPP_PARALLEL:
+        settings["llama_cpp_parallel"] = parallel
+    fit = str(raw.get("llama_cpp_fit") or "").strip().lower()
+    if fit in {"on", "off"}:
+        settings["llama_cpp_fit"] = fit
+    return settings
+
+
+def _gpu_for_mode(mode: str) -> int | None:
+    """Return the explicitly persisted physical GPU for a managed UI slot."""
+    mode_key = _normalize_mode(mode)
+    slots = _read_state_object(SLOT_GPU_ASSIGNMENTS_PATH).get("slots", {})
+    if not isinstance(slots, dict):
+        return None
+    try:
+        device = int(str(slots.get(mode_key)).strip())
+    except (TypeError, ValueError):
+        return None
+    return device if 0 <= device <= 255 else None
 
 
 def _normalize_mode(mode: str | None) -> str:
@@ -419,12 +471,14 @@ def main():
 
     mode = _mode_for_launch(args.api_port, args.model)
     runtime_env = _runtime_env()
+    runtime_settings = _runtime_settings_for_mode(mode)
+    effective_max_seq_len = str(runtime_settings.get("max_seq_len", args.max_seq_len))
     backend = _backend_for_mode(mode, runtime_env)
     try:
         plan = preflight_launch(
             api_port=args.api_port,
             model=args.model,
-            max_seq_len=args.max_seq_len,
+            max_seq_len=effective_max_seq_len,
             listen_host=args.listen_host,
             env=runtime_env,
             check_port=not args.skip_port_check,
@@ -468,7 +522,7 @@ def main():
         args.api_port,
         "--model", args.model,
         "--max-seq-len",
-        args.max_seq_len,
+        effective_max_seq_len,
         "--listen-host",
         args.listen_host,
     ]
@@ -480,9 +534,12 @@ def main():
             cmd.append("--no-webui")
     else:
         slot_prefix = f"LLM_{mode.upper()}_"
-        cuda_visible_devices = str(
-            runtime_env.get(f"{slot_prefix}CUDA_VISIBLE_DEVICES", runtime_env.get("CUDA_VISIBLE_DEVICES", "")) or ""
-        ).strip()
+        persisted_gpu = _gpu_for_mode(mode)
+        cuda_visible_devices = (
+            str(persisted_gpu)
+            if persisted_gpu is not None
+            else str(runtime_env.get(f"{slot_prefix}CUDA_VISIBLE_DEVICES", runtime_env.get("CUDA_VISIBLE_DEVICES", "")) or "").strip()
+        )
         if cuda_visible_devices:
             cmd += ["--cuda-visible-devices", cuda_visible_devices]
         if backend == "vllm" and mode == "embed":
@@ -496,11 +553,21 @@ def main():
             ).strip()
             cmd += ["--gpu-memory-utilization", gpu_memory, "--tensor-parallel-size", tensor_parallel]
         if backend == "llamacpp":
+            parallel = str(runtime_settings.get(
+                "llama_cpp_parallel",
+                runtime_env.get(f"{slot_prefix}LLAMA_CPP_PARALLEL", runtime_env.get("LLAMA_CPP_PARALLEL", "1")),
+            ))
+            fit = str(runtime_settings.get(
+                "llama_cpp_fit",
+                runtime_env.get(f"{slot_prefix}LLAMA_CPP_FIT", runtime_env.get("LLAMA_CPP_FIT", "off")),
+            ))
             cmd += [
                 "--n-gpu-layers",
                 str(runtime_env.get(f"{slot_prefix}LLAMA_CPP_N_GPU_LAYERS", runtime_env.get("LLAMA_CPP_N_GPU_LAYERS", "-1"))),
                 "--parallel",
-                str(runtime_env.get(f"{slot_prefix}LLAMA_CPP_PARALLEL", runtime_env.get("LLAMA_CPP_PARALLEL", "1"))),
+                parallel,
+                "--fit",
+                fit,
             ]
             tensor_split = str(
                 runtime_env.get(f"{slot_prefix}LLAMA_CPP_TENSOR_SPLIT", runtime_env.get("LLAMA_CPP_TENSOR_SPLIT", ""))

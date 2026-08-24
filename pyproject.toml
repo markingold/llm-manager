@@ -42,12 +42,13 @@ llm-manager-api = "llm_manager.server:main"
 llm-manager-deploy = "llm_manager.deployment:main"
 
 [tool.setuptools]
-packages = ["llm_manager", "llm_manager.evaluation", "llm_manager.providers", "llm_manager.router"]
+packages = ["llm_manager", "llm_manager.evaluation", "llm_manager.providers", "llm_manager.resources", "llm_manager.router"]
 
 [tool.setuptools.data-files]
 "share/llm-manager/config" = [
   "config/provider_models.json",
   "config/provider_policies.json",
+  "config/resource_registry.json",
   "config/settings.example.env",
   "config/engine-chat.env",
   "config/engine-intent.env",
@@ -63,11 +64,24 @@ packages = ["llm_manager", "llm_manager.evaluation", "llm_manager.providers", "l
   "web/js/domains/operations.js",
   "web/js/domains/providers-budget.js",
   "web/js/domains/router.js",
+  "web/js/domains/resources.js",
   "web/js/domains/shell.js",
 ]
-"share/llm-manager/systemd" = ["deploy/systemd/llm-manager-api.service", "deploy/systemd/llm-manager-engine@.service"]
+"share/llm-manager/systemd" = [
+  "deploy/systemd/llm-manager-api.service",
+  "deploy/systemd/llm-manager-engine@.service",
+  "deploy/systemd/llm-dual.service",
+]
 "share/llm-manager/sudoers" = ["deploy/sudoers/llm-manager"]
-"share/llm-manager/run" = ["run/engine_launcher.py", "run/launch_tgw.py", "run/launch_vllm.py", "run/launch_tabbyapi.py", "run/launch_llamacpp.py"]
+"share/llm-manager/run" = [
+  "run/engine_launcher.py",
+  "run/launch_tgw.py",
+  "run/launch_vllm.py",
+  "run/launch_tabbyapi.py",
+  "run/launch_llamacpp.py",
+  "run/launch_dual_runtime.py",
+  "run/launch_sillytavern.py",
+]
 
 [tool.pytest.ini_options]
 addopts = "--strict-config --strict-markers -ra --cov=llm_manager --cov-report=term-missing --cov-report=xml"

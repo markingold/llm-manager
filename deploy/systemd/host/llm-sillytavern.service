@@ -1,0 +1,25 @@
+[Unit]
+Description=LLM SillyTavern (standalone chat frontend)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=nova
+WorkingDirectory=/srv/2bananas/engines/SillyTavern
+Environment=LLM_MANAGER_ENGINES_ROOT=/srv/2bananas/engines
+Environment=SILLYTAVERN_ROOT=/srv/2bananas/engines/SillyTavern
+Environment=SILLYTAVERN_PORT=8001
+Environment=SILLYTAVERN_BIND_HOST=127.0.0.1
+EnvironmentFile=-/srv/2bananas/projects/llm-manager/secrets/.env
+ExecStart=/usr/bin/python3 /srv/2bananas/projects/llm-manager/run/launch_sillytavern.py
+Restart=on-failure
+RestartPreventExitStatus=78
+RestartSec=10
+TimeoutStartSec=180
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target

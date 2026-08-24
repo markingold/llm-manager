@@ -136,17 +136,36 @@ def test_models_lists_supported_chat_models_for_unloaded_intent_slot():
 
 def test_inspector_uses_authoritative_exllama_metadata_and_current_tgw_loaders():
     exl2 = _model("opaque-exl2", {"quantization_config": {"quant_method": "exl2"}})
-    exl3 = _model("opaque-exl3", {"quantization_config": {"quant_method": "exl3"}})
+    exl3 = _model("opaque-exl3", {
+        "quantization_config": {"quant_method": "exl3"},
+        "vision_config": {"model_type": "qwen3_5"},
+    })
 
     assert model_inspector.detect_kind(exl2) == "exl2"
     assert model_inspector.detect_loader("exl2") is None
     assert model_inspector.detect_kind(exl3) == "exl3"
+    assert model_inspector.inspect_one(exl3.name)["capabilities"] == ["chat", "completions", "vision"]
     assert model_inspector.detect_loader("exl3") == "ExLlamav3"
     assert model_inspector.detect_loader("transformers") == "Transformers"
     assert server._backend_supports_model_kind("tabbyapi", "exl2") is True
     assert server._backend_supports_model_kind("tgw", "exl2") is False
     assert server._backend_supports_model_kind("vllm", "awq") is True
     assert server._backend_supports_model_kind("tgw", "awq") is False
+
+
+def test_models_lists_multimodal_exl3_checkpoint_as_chat_capable():
+    model = _model("qwen-multimodal-exl3", {
+        "architectures": ["Qwen3_5ForConditionalGeneration"],
+        "quantization_config": {"quant_method": "exl3"},
+        "vision_config": {"model_type": "qwen3_5"},
+    })
+
+    result = server.models()
+
+    assert model.name in result["chat"]
+    assert model.name in result["intent"]
+    assert model.name in result["small"]
+    assert result["meta"][model.name]["kind"] == "exl3"
 
 
 def test_readiness_poll_requires_an_exact_reported_model(monkeypatch: pytest.MonkeyPatch):

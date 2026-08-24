@@ -174,6 +174,60 @@ def test_failed_preflight_never_executes_and_redacts_event(monkeypatch: pytest.M
     assert "[REDACTED]" in event["detail"]
 
 
+def test_engine_launcher_forwards_per_slot_llamacpp_fit(monkeypatch: pytest.MonkeyPatch):
+    launcher = _load_engine_launcher()
+    runtime_env = {"LLM_CHAT_LLAMA_CPP_FIT": "on"}
+    monkeypatch.setattr(launcher, "_runtime_env", lambda: runtime_env)
+    monkeypatch.setattr(launcher, "_runtime_settings_for_mode", lambda _mode: {})
+    monkeypatch.setattr(launcher, "_backend_for_mode", lambda *_args: "llamacpp")
+    monkeypatch.setattr(
+        launcher,
+        "preflight_launch",
+        lambda **_kwargs: {
+            "model_kind": "gguf",
+            "launcher": Path("/tmp/launch_llamacpp.py"),
+            "runtime_env": runtime_env,
+        },
+    )
+    captured = {}
+
+    def execv(executable, argv):
+        captured.update({"executable": executable, "argv": argv})
+        raise SystemExit(0)
+
+    monkeypatch.setattr(launcher.os, "execv", execv)
+    monkeypatch.setattr(sys, "argv", [
+        "engine_launcher.py",
+        "--api-port", "8500",
+        "--model", "chat_active_model",
+        "--max-seq-len", "8192",
+    ])
+
+    with pytest.raises(SystemExit):
+        launcher.main()
+
+    argv = captured["argv"]
+    assert argv[argv.index("--fit") + 1] == "on"
+
+
+def test_engine_restart_allows_large_model_shutdown_time(monkeypatch: pytest.MonkeyPatch):
+    captured = {}
+
+    class Result:
+        returncode = 0
+        stderr = ""
+        stdout = ""
+
+    def fake_systemctl(args, timeout=30):
+        captured.update({"args": args, "timeout": timeout})
+        return Result()
+
+    monkeypatch.setattr(server, "_systemctl", fake_systemctl)
+    server._systemctl_restart("llm-a.service")
+
+    assert captured == {"args": ["restart", "llm-a.service"], "timeout": 120}
+
+
 def test_repository_units_bound_restarts_and_suppress_static_config_errors():
     root = Path(__file__).resolve().parents[1]
     unit_paths = [
@@ -183,6 +237,7 @@ def test_repository_units_bound_restarts_and_suppress_static_config_errors():
         root / "deploy/systemd/host/llm-b.service",
         root / "deploy/systemd/host/llm-c.service",
         root / "deploy/systemd/host/llm-tgw-webui.service",
+        root / "deploy/systemd/host/llm-sillytavern.service",
     ]
     for path in unit_paths:
         content = path.read_text()

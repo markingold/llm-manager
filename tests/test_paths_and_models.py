@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import struct
 import sys
 from pathlib import Path
 
@@ -103,6 +104,77 @@ def test_inspector_will_not_read_outside_model_root(tmp_path: Path):
     assert result["exists"] is False
 
 
+def _write_context_only_gguf(path: Path, architecture: str, context_length: int) -> None:
+    key = f"{architecture}.context_length".encode("utf-8")
+    path.write_bytes(
+        b"GGUF"
+        + struct.pack("<IQQ", 3, 0, 1)
+        + struct.pack("<Q", len(key))
+        + key
+        + struct.pack("<II", 4, context_length)
+    )
+
+
+def test_gguf_context_metadata_and_cydonia_recommendation(tmp_path: Path):
+    model = Path(model_inspector.MODELS_DIR) / "Cydonia-24B-v4zg-Q4_K_M"
+    model.mkdir()
+    _write_context_only_gguf(model / "cydonia.gguf", "mistral", 131072)
+
+    inspected = model_inspector.inspect_one(model.name)
+
+    assert inspected["native_context_length"] == 131072
+    assert inspected["recommended_context_length"] == 32768
+
+
+def test_cydonia_switch_defaults_to_32k_and_remembers_runtime_settings():
+    model = server.MODELS_DIR / "Cydonia-24B-v4zg-Q4_K_M"
+    model.mkdir()
+    _write_context_only_gguf(model / "cydonia.gguf", "mistral", 131072)
+
+    result = server.switch_model("chat", model.name, bounce=False, backend="llamacpp")
+
+    assert result["runtime_settings"] == {
+        "max_seq_len": 32768,
+        "llama_cpp_parallel": 1,
+        "llama_cpp_fit": "off",
+    }
+    state = server.read_slot_runtime_settings_state()
+    assert state["slots"]["chat"]["max_seq_len"] == 32768
+    assert state["models"][model.name]["max_seq_len"] == 32768
+
+    higher = server.switch_model(
+        "chat",
+        model.name,
+        bounce=False,
+        backend="llamacpp",
+        max_seq_len=262144,
+    )
+    assert higher["runtime_settings"]["max_seq_len"] == 262144
+    assert higher["context_exceeds_native"] is True
+
+
+def test_engine_launcher_reads_validated_slot_runtime_settings(tmp_path: Path):
+    launcher = _load_engine_launcher()
+    state_path = tmp_path / "slot_runtime_settings.json"
+    state_path.write_text(json.dumps({
+        "schema_version": 1,
+        "slots": {
+            "chat": {
+                "max_seq_len": 32768,
+                "llama_cpp_parallel": 2,
+                "llama_cpp_fit": "off",
+            },
+        },
+    }))
+    launcher.SLOT_RUNTIME_SETTINGS_PATH = state_path
+
+    assert launcher._runtime_settings_for_mode("chat") == {
+        "max_seq_len": 32768,
+        "llama_cpp_parallel": 2,
+        "llama_cpp_fit": "off",
+    }
+
+
 def test_tgw_launcher_uses_absolute_server_runtime_and_slot_bind_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     launcher = _load_run_script("launch_tgw.py")
     models = tmp_path / "models"
@@ -172,6 +244,98 @@ def test_llamacpp_selects_one_managed_gguf_and_rejects_ambiguity(tmp_path: Path)
     with pytest.raises(SystemExit):
         launcher._select_gguf(model)
     assert launcher._select_gguf(model, "model-q4.gguf").name == "model-q4.gguf"
+
+
+def test_llamacpp_launcher_disables_automatic_fit_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    launcher = _load_run_script("launch_llamacpp.py")
+    models = tmp_path / "models"
+    model = models / "qwen-27b"
+    model.mkdir(parents=True)
+    gguf = model / "model-q4-k-m.gguf"
+    gguf.write_bytes(b"GGUF")
+    captured = {}
+
+    monkeypatch.setattr(launcher, "detect_kind", lambda _path: "gguf")
+    monkeypatch.setattr(launcher, "resolve_llamacpp_server", lambda _env: "/usr/bin/llama-server")
+
+    def execv(executable, argv):
+        captured.update({"executable": executable, "argv": argv})
+        raise SystemExit(0)
+
+    monkeypatch.setattr(launcher.os, "execv", execv)
+    monkeypatch.setattr(sys, "argv", [
+        "launch_llamacpp.py",
+        "--api-port", "8500",
+        "--model", model.name,
+        "--model-dir", str(models),
+        "--max-seq-len", "8192",
+    ])
+
+    with pytest.raises(SystemExit):
+        launcher.main()
+
+    argv = captured["argv"]
+    assert argv[argv.index("--model") + 1] == str(gguf)
+    assert argv[argv.index("--ctx-size") + 1] == "8192"
+    assert argv[argv.index("--fit") + 1] == "off"
+
+
+def test_llamacpp_fit_mode_is_validated():
+    launcher = _load_run_script("launch_llamacpp.py")
+    assert launcher._normalize_fit("ON") == "on"
+    assert launcher._normalize_fit(None) == "off"
+    with pytest.raises(SystemExit):
+        launcher._normalize_fit("maybe")
+
+
+def test_llamacpp_reads_validated_per_model_metadata_overrides(tmp_path: Path):
+    launcher = _load_run_script("launch_llamacpp.py")
+    model = tmp_path / "qwen35-model"
+    model.mkdir()
+    (model / "llm-manager.json").write_text(json.dumps({
+        "schema_version": 1,
+        "llamacpp": {"override_kv": ["tokenizer.ggml.pre=str:qwen35"]},
+    }))
+
+    assert launcher._model_override_kv(model) == ["tokenizer.ggml.pre=str:qwen35"]
+
+    (model / "llm-manager.json").write_text('{"llamacpp":{"override_kv":"invalid"}}')
+    with pytest.raises(SystemExit):
+        launcher._model_override_kv(model)
+
+
+def test_llamacpp_reads_validated_per_model_mtp_settings(tmp_path: Path):
+    launcher = _load_run_script("launch_llamacpp.py")
+    model = tmp_path / "qwen35-mtp-model"
+    model.mkdir()
+    (model / "llm-manager.json").write_text(json.dumps({
+        "schema_version": 1,
+        "llamacpp": {"spec_type": "draft-mtp", "spec_draft_n_max": 1},
+    }))
+
+    assert launcher._model_speculation_args(model) == [
+        "--spec-type", "draft-mtp", "--spec-draft-n-max", "1",
+    ]
+
+    (model / "llm-manager.json").write_text('{"llamacpp":{"spec_type":"unsafe"}}')
+    with pytest.raises(SystemExit):
+        launcher._model_speculation_args(model)
+
+
+def test_llamacpp_reads_validated_per_model_warmup_setting(tmp_path: Path):
+    launcher = _load_run_script("launch_llamacpp.py")
+    model = tmp_path / "mistral-model"
+    model.mkdir()
+    (model / "llm-manager.json").write_text(json.dumps({
+        "schema_version": 1,
+        "llamacpp": {"warmup": False, "kv_offload": False},
+    }))
+
+    assert launcher._model_runtime_args(model) == ["--no-warmup", "--no-kv-offload"]
+
+    (model / "llm-manager.json").write_text('{"llamacpp":{"warmup":"no"}}')
+    with pytest.raises(SystemExit):
+        launcher._model_runtime_args(model)
 
 
 def test_lora_is_exposed_only_with_a_managed_base_model():
@@ -288,3 +452,40 @@ def test_engine_status_uses_slot_specific_resource_controls(monkeypatch: pytest.
     row = server._engine_def("chat", env={"CUDA_VISIBLE_DEVICES": "1"}, provider_models={})
     assert row["resources"]["cuda_visible_devices"] == "0"
     assert row["resources"]["vllm_gpu_memory_utilization"] == "0.85"
+    assert row["runtime_settings"]["max_seq_len"] == 8192
+
+
+def test_gpu_assignments_default_every_ui_slot_to_chat_gpu(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("LLM_CHAT_CUDA_VISIBLE_DEVICES", "1")
+    monkeypatch.setenv("LLM_INTENT_CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("LLM_SMALL_CUDA_VISIBLE_DEVICES", "0")
+
+    assert server.read_slot_gpu_assignments() == {"chat": 1, "intent": 1, "small": 1}
+
+    server.set_slot_gpu_assignment("intent", 0)
+    assert server.read_slot_gpu_assignments() == {"chat": 1, "intent": 0, "small": 1}
+
+
+def test_switch_persists_selected_gpu_for_launcher():
+    model = server.MODELS_DIR / "gpu-selectable"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({"model_type": "llama"}))
+
+    result = server.switch_model("chat", model.name, bounce=False, backend="tgw", gpu_device=1)
+
+    assert result["gpu_device"] == 1
+    assert server.read_slot_gpu_assignments()["chat"] == 1
+
+
+def test_engine_launcher_reads_persisted_gpu_assignment(tmp_path: Path):
+    launcher = _load_engine_launcher()
+    state_path = tmp_path / "slot_gpu_assignments.json"
+    state_path.write_text(json.dumps({
+        "schema_version": 1,
+        "slots": {"chat": 0, "intent": 1, "small": 0},
+    }))
+    launcher.SLOT_GPU_ASSIGNMENTS_PATH = state_path
+
+    assert launcher._gpu_for_mode("chat") == 0
+    assert launcher._gpu_for_mode("intent") == 1
+    assert launcher._gpu_for_mode("small") == 0

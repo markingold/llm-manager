@@ -49,6 +49,12 @@ try:
         public_backend_probe,
         resolve_vllm_python,
     )
+    from .companion_apps import (
+        companion_app_version_state,
+        refresh_companion_versions,
+        start_companion_version_checks,
+        stop_companion_version_checks,
+    )
     from .config_migrations import (
         CONFIG_SCHEMA_VERSION,
         MODEL_CAPABILITIES,
@@ -64,10 +70,12 @@ try:
         LocalEvalResponse,
     )
     from .logging_setup import configure_logging, get_logger
-    from .model_inspector import detect_kind, detect_loader, get_gpu_info, inspect_batch, inspect_one
+    from .model_inspector import detect_kind, detect_loader, inspect_batch, inspect_one
     from .providers.local import LocalProviderAdapter
     from .providers.openai import OpenAIProviderAdapter
     from .providers.openrouter import OpenRouterProviderAdapter
+    from .resources import ResourceBroker
+    from .resources.api import build_resource_router
     from .router.contracts import (
         RouterChatRequest,
         RouterChatResponse,
@@ -94,6 +102,12 @@ except ImportError:  # Support direct execution via `python llm_manager/server.p
         public_backend_probe,
         resolve_vllm_python,
     )
+    from companion_apps import (
+        companion_app_version_state,
+        refresh_companion_versions,
+        start_companion_version_checks,
+        stop_companion_version_checks,
+    )
     from config_migrations import (
         CONFIG_SCHEMA_VERSION,
         MODEL_CAPABILITIES,
@@ -109,10 +123,12 @@ except ImportError:  # Support direct execution via `python llm_manager/server.p
         LocalEvalResponse,
     )
     from logging_setup import configure_logging, get_logger
-    from model_inspector import detect_kind, detect_loader, get_gpu_info, inspect_batch, inspect_one
+    from model_inspector import detect_kind, detect_loader, inspect_batch, inspect_one
     from providers.local import LocalProviderAdapter
     from providers.openai import OpenAIProviderAdapter
     from providers.openrouter import OpenRouterProviderAdapter
+    from resources import ResourceBroker
+    from resources.api import build_resource_router
     from router.contracts import (
         RouterChatRequest,
         RouterChatResponse,
@@ -142,6 +158,7 @@ ROOT = Path(
 ).resolve()
 ENGINES_ROOT = Path(os.getenv("LLM_MANAGER_ENGINES_ROOT", "/srv/2bananas/engines")).resolve()
 MODELS_DIR = Path(os.getenv("SERVER_MODELS_DIR", os.getenv("MODELS_DIR", "/srv/2bananas/engines/models")))
+EMBED_MODELS_DIR = Path(os.getenv("LLM_EMBED_MODELS_DIR", str(ENGINES_ROOT / "models"))).resolve()
 CONFIG_DIR = Path(os.getenv("LLM_MANAGER_CONFIG_DIR", str(ROOT / "config"))).resolve()
 SECRETS_DIR = Path(os.getenv("LLM_MANAGER_SECRETS_DIR", str(ROOT / "secrets"))).resolve()
 CONFIG_PATH = ROOT / "model_configs.json"
@@ -151,14 +168,29 @@ PROVIDER_MODELS_PATH = CONFIG_DIR / "provider_models.json"
 PROVIDER_POLICIES_PATH = CONFIG_DIR / "provider_policies.json"
 STATE_DIR = Path(os.getenv("LLM_MANAGER_STATE_DIR", str(ROOT / "run" / "state"))).resolve()
 SLOT_BACKENDS_PATH = STATE_DIR / "slot_backends.json"
+SLOT_RUNTIME_SETTINGS_PATH = STATE_DIR / "slot_runtime_settings.json"
+SLOT_GPU_ASSIGNMENTS_PATH = STATE_DIR / "slot_gpu_assignments.json"
 PROVIDER_STATE_PATH = STATE_DIR / "provider_runtime_state.json"
 RUNTIME_DB_PATH = STATE_DIR / "runtime.db"
+RESOURCE_REGISTRY_PATH = Path(
+    os.getenv("LLM_MANAGER_RESOURCE_REGISTRY", str(CONFIG_DIR / "resource_registry.json"))
+).resolve()
 SCRIPTS_DIR = ROOT / "app" / "src" / "llm_manager"
 LOGS_DIR = Path(os.getenv("LLM_MANAGER_LOG_DIR", str(ROOT / "run" / "logs"))).resolve()
 
 SLOT_MODES = ("chat", "intent", "small", "embed")
+GPU_ASSIGNABLE_SLOT_MODES = ("chat", "intent", "small")
 DEFAULT_SLOT_BACKENDS = {"chat": "tgw", "intent": "tgw", "small": "tgw", "embed": "vllm"}
 SLOT_DEFAULT_PORTS = {"chat": 8500, "intent": 8501, "small": 8502, "embed": 8503}
+DEFAULT_SLOT_RUNTIME_SETTINGS = {
+    "chat": {"max_seq_len": 8192, "llama_cpp_parallel": 1, "llama_cpp_fit": "off"},
+    "intent": {"max_seq_len": 8192, "llama_cpp_parallel": 1, "llama_cpp_fit": "off"},
+    "small": {"max_seq_len": 8192, "llama_cpp_parallel": 1, "llama_cpp_fit": "off"},
+    "embed": {"max_seq_len": 512, "llama_cpp_parallel": 1, "llama_cpp_fit": "off"},
+}
+MIN_RUNTIME_CONTEXT = 512
+MAX_RUNTIME_CONTEXT = 2_097_152
+ALLOWED_LLAMA_CPP_PARALLEL = {1, 2, 4, 8}
 SWITCH_LIFECYCLE_MODES = {"legacy", "auto", "native"}
 DEFAULT_TABBYAPI_NATIVE_MAX_SEQ_LEN = 16384
 SENSITIVE_ENV_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD")
@@ -394,6 +426,8 @@ PROVIDER_STATE_TRANSACTION = threading.local()
 CONFIG_MIGRATION_LOCK = threading.RLock()
 RUNTIME_STORE_LOCK = threading.Lock()
 RUNTIME_STORE_CACHE: tuple[Path, Path, SQLiteRuntimeStore] | None = None
+RESOURCE_BROKER_LOCK = threading.Lock()
+RESOURCE_BROKER_CACHE: tuple[Path, Path, ResourceBroker] | None = None
 SLOT_STATE_LOCK = threading.RLock()
 MODEL_LIFECYCLE_LOCK = threading.RLock()
 EVAL_WORKER_STARTED = False
@@ -446,6 +480,10 @@ DEFAULTS = {
     "TGW_WEBUI_PORT": os.getenv("TGW_WEBUI_PORT", os.getenv("TGW_CHAT_WEBUI_PORT", "7860")),
     "TGW_WEBUI_BIND_HOST": os.getenv("TGW_WEBUI_BIND_HOST", os.getenv("TGW_CHAT_WEBUI_BIND_HOST", "127.0.0.1")),
     "TGW_WEBUI_PUBLIC_URL": os.getenv("TGW_WEBUI_PUBLIC_URL", os.getenv("TGW_CHAT_WEBUI_PUBLIC_URL", "")),
+    "SILLYTAVERN_ROOT": os.getenv("SILLYTAVERN_ROOT", "/srv/2bananas/engines/SillyTavern"),
+    "SILLYTAVERN_PORT": os.getenv("SILLYTAVERN_PORT", "8001"),
+    "SILLYTAVERN_BIND_HOST": os.getenv("SILLYTAVERN_BIND_HOST", "127.0.0.1"),
+    "SILLYTAVERN_PUBLIC_URL": os.getenv("SILLYTAVERN_PUBLIC_URL", ""),
 }
 
 # -----------------------------------------------------------------------------
@@ -456,9 +494,32 @@ LLM_MANAGER_PORT = int(os.getenv("LLM_MANAGER_PORT", os.getenv("PORT", "8101")))
 configure_logging()
 log = get_logger("llm_manager.api")
 
+
+def _resource_broker() -> ResourceBroker:
+    global RESOURCE_BROKER_CACHE
+    database_path = Path(RUNTIME_DB_PATH)
+    registry_path = Path(RESOURCE_REGISTRY_PATH)
+    cached = RESOURCE_BROKER_CACHE
+    if cached is not None and cached[0] == database_path and cached[1] == registry_path:
+        return cached[2]
+    with RESOURCE_BROKER_LOCK:
+        cached = RESOURCE_BROKER_CACHE
+        if cached is None or cached[0] != database_path or cached[1] != registry_path:
+            if cached is not None:
+                cached[2].stop()
+            broker = ResourceBroker(database_path, registry_path)
+            RESOURCE_BROKER_CACHE = (database_path, registry_path, broker)
+        return RESOURCE_BROKER_CACHE[2]
+
 @asynccontextmanager
 async def _app_lifespan(_app: FastAPI):
     _startup_runtime_reconciliation()
+    resource_broker = None
+    if _env_flag(os.getenv("LLM_RESOURCE_MANAGER_AUTOSTART"), True):
+        resource_broker = _resource_broker()
+        resource_broker.reconcile()
+        resource_broker.start()
+    start_companion_version_checks()
     log.info(
         "LLM Manager API started",
         extra={
@@ -471,11 +532,15 @@ async def _app_lifespan(_app: FastAPI):
         yield
     finally:
         EVAL_SCHEDULER_STOP_EVENT.set()
+        if resource_broker is not None:
+            resource_broker.stop()
+        stop_companion_version_checks()
         log.info("LLM Manager API stopped", extra={"event": "component.stopped"})
 
 
 app = FastAPI(title="LLM Manager API", version="2.0", lifespan=_app_lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.include_router(build_resource_router(_resource_broker))
 
 
 @app.middleware("http")
@@ -701,6 +766,7 @@ def _tgw_webui_state(
         "public_url": config["public_url"],
         "launch_url": _tgw_webui_launch_url(config, request=request),
         "listening": listening,
+        "version": companion_app_version_state("tgw-webui", env),
     }
 
 
@@ -709,6 +775,96 @@ def _tgw_webui_action(action: str):
     if not unit:
         raise HTTPException(400, "SYSTEMD unit not configured for TGW WebUI (SYSTEMD_TGW_WEBUI)")
 
+    if action == "start":
+        _systemctl_start(unit)
+    elif action == "stop":
+        _systemctl_stop(unit)
+    elif action == "restart":
+        _systemctl_restart(unit)
+    else:
+        raise HTTPException(400, "action must be start|stop|restart")
+    return unit
+
+
+def _sillytavern_config(env: dict | None = None) -> dict:
+    source = env or read_env()
+    return {
+        "port": _env_int(source.get("SILLYTAVERN_PORT"), 8001),
+        "bind_host": str(source.get("SILLYTAVERN_BIND_HOST") or "127.0.0.1").strip() or "127.0.0.1",
+        "public_url": str(source.get("SILLYTAVERN_PUBLIC_URL") or "").strip(),
+    }
+
+
+def _sillytavern_state(env: dict | None = None, request: Request | None = None) -> dict:
+    config = _sillytavern_config(env)
+    unit = os.getenv("SYSTEMD_SILLYTAVERN", "llm-sillytavern.service")
+    state = _systemctl_show(unit) if unit else {"error": "SYSTEMD unit not configured"}
+    active_state = str(state.get("ActiveState") or "")
+    active = active_state == "active"
+    launch_url = _tgw_webui_launch_url(config, request=request)
+    return {
+        "unit": unit,
+        "service_configured": bool(unit),
+        "active": active,
+        "active_state": active_state,
+        "systemd": state,
+        **config,
+        "launch_url": launch_url,
+        "listening": _is_listening(config["port"]) if active else False,
+        "version": companion_app_version_state("sillytavern", env),
+    }
+
+
+def _sillytavern_action(action: str) -> str:
+    unit = os.getenv("SYSTEMD_SILLYTAVERN", "llm-sillytavern.service")
+    if not unit:
+        raise HTTPException(400, "SYSTEMD unit not configured for SillyTavern (SYSTEMD_SILLYTAVERN)")
+    if action == "start":
+        _systemctl_start(unit)
+    elif action == "stop":
+        _systemctl_stop(unit)
+    elif action == "restart":
+        _systemctl_restart(unit)
+    else:
+        raise HTTPException(400, "action must be start|stop|restart")
+    return unit
+
+
+def _openclaw_config(env: dict | None = None) -> dict:
+    source = dict(os.environ)
+    if isinstance(env, dict):
+        source.update(env)
+    else:
+        source.update(read_env())
+    return {
+        "port": _env_int(source.get("OPENCLAW_PORT"), 18789),
+        "bind_host": str(source.get("OPENCLAW_BIND_HOST") or "127.0.0.1").strip() or "127.0.0.1",
+        "public_url": str(source.get("OPENCLAW_PUBLIC_URL") or "").strip(),
+    }
+
+
+def _openclaw_state(env: dict | None = None, request: Request | None = None) -> dict:
+    config = _openclaw_config(env)
+    unit = os.getenv("SYSTEMD_OPENCLAW", "llm-openclaw.service")
+    state = _systemctl_show(unit) if unit else {"error": "SYSTEMD unit not configured"}
+    active_state = str(state.get("ActiveState") or "")
+    active = active_state == "active"
+    return {
+        "unit": unit,
+        "service_configured": bool(unit),
+        "active": active,
+        "active_state": active_state,
+        "systemd": state,
+        **config,
+        "launch_url": _tgw_webui_launch_url(config, request=request),
+        "listening": _is_listening(config["port"]) if active else False,
+    }
+
+
+def _openclaw_action(action: str) -> str:
+    unit = os.getenv("SYSTEMD_OPENCLAW", "llm-openclaw.service")
+    if not unit:
+        raise HTTPException(400, "SYSTEMD unit not configured for OpenClaw (SYSTEMD_OPENCLAW)")
     if action == "start":
         _systemctl_start(unit)
     elif action == "stop":
@@ -826,10 +982,14 @@ def _resolve_path_within(
     raise HTTPException(422, f"{label} must be an {requirement}: {allowed}")
 
 
-def _resolve_model_directory(model_dir: str) -> Path:
+def _model_root_for_mode(mode: str) -> Path:
+    return EMBED_MODELS_DIR if _normalize_slot_mode(mode) == "embed" else MODELS_DIR.resolve()
+
+
+def _resolve_model_directory(model_dir: str, mode: str = "chat") -> Path:
     return _resolve_path_within(
         model_dir,
-        [MODELS_DIR],
+        [_model_root_for_mode(mode)],
         must_exist=True,
         must_be_dir=True,
         label="model_dir",
@@ -884,6 +1044,175 @@ def _normalize_slot_mode(mode: str | None, default: str = "chat") -> str:
     if raw in SLOT_MODES:
         return raw
     return default
+
+
+def _normalize_runtime_settings(values: dict | None, mode: str = "chat") -> dict:
+    mode_key = _normalize_slot_mode(mode)
+    defaults = DEFAULT_SLOT_RUNTIME_SETTINGS[mode_key]
+    source = values if isinstance(values, dict) else {}
+    try:
+        max_seq_len = int(source.get("max_seq_len", defaults["max_seq_len"]))
+    except (TypeError, ValueError):
+        max_seq_len = int(defaults["max_seq_len"])
+    if not MIN_RUNTIME_CONTEXT <= max_seq_len <= MAX_RUNTIME_CONTEXT:
+        max_seq_len = int(defaults["max_seq_len"])
+
+    try:
+        parallel = int(source.get("llama_cpp_parallel", defaults["llama_cpp_parallel"]))
+    except (TypeError, ValueError):
+        parallel = int(defaults["llama_cpp_parallel"])
+    if parallel not in ALLOWED_LLAMA_CPP_PARALLEL:
+        parallel = int(defaults["llama_cpp_parallel"])
+
+    fit = str(source.get("llama_cpp_fit", defaults["llama_cpp_fit"]) or "off").strip().lower()
+    if fit not in {"on", "off"}:
+        fit = str(defaults["llama_cpp_fit"])
+    return {"max_seq_len": max_seq_len, "llama_cpp_parallel": parallel, "llama_cpp_fit": fit}
+
+
+def read_slot_runtime_settings_state() -> dict:
+    with SLOT_STATE_LOCK:
+        default = {"schema_version": 1, "slots": {}, "models": {}}
+        if not SLOT_RUNTIME_SETTINGS_PATH.exists():
+            return default
+        try:
+            raw = json.loads(SLOT_RUNTIME_SETTINGS_PATH.read_text())
+        except Exception:
+            return default
+        if not isinstance(raw, dict):
+            return default
+        slots = raw.get("slots", {}) if isinstance(raw.get("slots"), dict) else {}
+        models = raw.get("models", {}) if isinstance(raw.get("models"), dict) else {}
+        clean_slots = {
+            mode: _normalize_runtime_settings(slots[mode], mode)
+            for mode in SLOT_MODES
+            if isinstance(slots.get(mode), dict)
+        }
+        clean_models = {
+            str(name): _normalize_runtime_settings(settings, "chat")
+            for name, settings in models.items()
+            if str(name).strip() and isinstance(settings, dict)
+        }
+        return {"schema_version": 1, "slots": clean_slots, "models": clean_models}
+
+
+def write_slot_runtime_settings_state(state: dict) -> None:
+    with SLOT_STATE_LOCK:
+        slots = state.get("slots", {}) if isinstance(state.get("slots"), dict) else {}
+        models = state.get("models", {}) if isinstance(state.get("models"), dict) else {}
+        normalized = {
+            "schema_version": 1,
+            "slots": {
+                mode: _normalize_runtime_settings(settings, mode)
+                for mode, settings in slots.items()
+                if mode in SLOT_MODES and isinstance(settings, dict)
+            },
+            "models": {
+                str(name): _normalize_runtime_settings(settings, "chat")
+                for name, settings in models.items()
+                if str(name).strip() and isinstance(settings, dict)
+            },
+        }
+        _atomic_write_text(
+            SLOT_RUNTIME_SETTINGS_PATH,
+            json.dumps(normalized, indent=2, sort_keys=True) + "\n",
+            mode=0o600,
+        )
+
+
+def slot_runtime_settings(mode: str, model_name: str | None = None) -> dict:
+    mode_key = _normalize_slot_mode(mode)
+    state = read_slot_runtime_settings_state()
+    if model_name and isinstance(state["models"].get(model_name), dict):
+        return _normalize_runtime_settings(state["models"][model_name], mode_key)
+    if isinstance(state["slots"].get(mode_key), dict):
+        return _normalize_runtime_settings(state["slots"][mode_key], mode_key)
+    return dict(DEFAULT_SLOT_RUNTIME_SETTINGS[mode_key])
+
+
+def set_slot_runtime_settings(mode: str, model_name: str, settings: dict) -> dict:
+    mode_key = _normalize_slot_mode(mode)
+    normalized = _normalize_runtime_settings(settings, mode_key)
+    state = read_slot_runtime_settings_state()
+    state["slots"][mode_key] = normalized
+    state["models"][str(model_name)] = normalized
+    write_slot_runtime_settings_state(state)
+    return normalized
+
+
+def _normalize_gpu_device(value, default: int | None = None) -> int | None:
+    try:
+        device = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return device if 0 <= device <= 255 else default
+
+
+def _configured_chat_gpu(env: dict | None = None) -> int:
+    source = env if isinstance(env, dict) else read_env()
+    candidates = (
+        os.getenv("LLM_CHAT_CUDA_VISIBLE_DEVICES"),
+        source.get("LLM_CHAT_CUDA_VISIBLE_DEVICES"),
+        os.getenv("CUDA_VISIBLE_DEVICES"),
+        source.get("CUDA_VISIBLE_DEVICES"),
+    )
+    for candidate in candidates:
+        first = str(candidate or "").split(",", 1)[0].strip()
+        normalized = _normalize_gpu_device(first)
+        if normalized is not None:
+            return normalized
+    return 0
+
+
+def read_slot_gpu_assignments(env: dict | None = None) -> dict[str, int]:
+    """Return one physical GPU per UI model slot, defaulting every slot to Chat's GPU."""
+    with SLOT_STATE_LOCK:
+        stored: dict = {}
+        if SLOT_GPU_ASSIGNMENTS_PATH.exists():
+            try:
+                raw = json.loads(SLOT_GPU_ASSIGNMENTS_PATH.read_text())
+                if isinstance(raw, dict):
+                    stored = raw.get("slots", raw)
+                    if not isinstance(stored, dict):
+                        stored = {}
+            except Exception:
+                stored = {}
+
+        chat_default = _configured_chat_gpu(env)
+        chat_device = _normalize_gpu_device(stored.get("chat"), chat_default)
+        return {
+            mode: _normalize_gpu_device(stored.get(mode), chat_device)
+            for mode in GPU_ASSIGNABLE_SLOT_MODES
+        }
+
+
+def write_slot_gpu_assignments(assignments: dict) -> None:
+    with SLOT_STATE_LOCK:
+        chat_default = _configured_chat_gpu()
+        chat_device = _normalize_gpu_device(assignments.get("chat"), chat_default)
+        normalized = {
+            mode: _normalize_gpu_device(assignments.get(mode), chat_device)
+            for mode in GPU_ASSIGNABLE_SLOT_MODES
+        }
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        _atomic_write_text(
+            SLOT_GPU_ASSIGNMENTS_PATH,
+            json.dumps({"schema_version": 1, "slots": normalized}, indent=2, sort_keys=True) + "\n",
+            mode=0o600,
+        )
+
+
+def set_slot_gpu_assignment(mode: str, gpu_device: int) -> int:
+    mode_key = _normalize_slot_mode(mode, default="")
+    if mode_key not in GPU_ASSIGNABLE_SLOT_MODES:
+        raise HTTPException(400, "GPU assignment is supported for chat, intent, and small slots")
+    normalized = _normalize_gpu_device(gpu_device)
+    if normalized is None:
+        raise HTTPException(400, "gpu_device must be a physical GPU index between 0 and 255")
+    current = read_slot_gpu_assignments()
+    current[mode_key] = normalized
+    write_slot_gpu_assignments(current)
+    return normalized
 
 
 def _slot_alias_for_mode(mode: str) -> str:
@@ -8234,7 +8563,7 @@ def current_links():
     ck = MODELS_DIR / "chat_active_model"
     ik = MODELS_DIR / "intent_active_model"
     sk = MODELS_DIR / "small_active_model"
-    ek = MODELS_DIR / "embed_active_model"
+    ek = EMBED_MODELS_DIR / "embed_active_model"
     return {
         "chat":   tgt(ck) if ck.exists() else None,
         "intent": tgt(ik) if ik.exists() else None,
@@ -8259,7 +8588,9 @@ def _systemctl(args: list[str], timeout: int = 30) -> subprocess.CompletedProces
     return subprocess.run(["sudo", "/bin/systemctl"] + args, capture_output=True, text=True, timeout=timeout)
 
 def _systemctl_restart(unit: str):
-    r = _systemctl(["restart", unit])
+    # llama.cpp may spend tens of seconds cancelling an in-flight generation and
+    # releasing a large KV cache before systemd completes a clean restart.
+    r = _systemctl(["restart", unit], timeout=120)
     if r.returncode != 0:
         raise HTTPException(status_code=500, detail=f"systemctl restart failed for {unit}: {(r.stderr or r.stdout)[-500:]}")
 
@@ -8663,6 +8994,10 @@ def switch_model(
     native_max_seq_len: int | None = None,
     require_loaded: bool = False,
     readiness_timeout_seconds: float | None = None,
+    max_seq_len: int | None = None,
+    llama_cpp_parallel: int | None = None,
+    llama_cpp_fit: str | None = None,
+    gpu_device: int | None = None,
 ):
     # Historical UI used 'util' for the third slot -> treat as small.
     if mode == "util":
@@ -8676,11 +9011,25 @@ def switch_model(
     normalized_lifecycle_mode = _normalize_switch_lifecycle_mode(lifecycle_mode)
     if native_max_seq_len is not None and int(native_max_seq_len) <= 0:
         raise HTTPException(400, "native_max_seq_len must be > 0 when provided")
+    requested_context = max_seq_len if max_seq_len is not None else native_max_seq_len
+    if requested_context is not None and not MIN_RUNTIME_CONTEXT <= int(requested_context) <= MAX_RUNTIME_CONTEXT:
+        raise HTTPException(400, f"max_seq_len must be between {MIN_RUNTIME_CONTEXT} and {MAX_RUNTIME_CONTEXT}")
+    if llama_cpp_parallel is not None and int(llama_cpp_parallel) not in ALLOWED_LLAMA_CPP_PARALLEL:
+        raise HTTPException(400, "llama_cpp_parallel must be one of: 1, 2, 4, 8")
+    requested_fit = str(llama_cpp_fit or "").strip().lower()
+    if llama_cpp_fit is not None and requested_fit not in {"on", "off"}:
+        raise HTTPException(400, "llama_cpp_fit must be on or off")
+    if gpu_device is not None:
+        if mode not in GPU_ASSIGNABLE_SLOT_MODES:
+            raise HTTPException(400, "gpu_device is supported for chat, intent, and small slots")
+        if _normalize_gpu_device(gpu_device) is None:
+            raise HTTPException(400, "gpu_device must be a physical GPU index between 0 and 255")
 
-    target = _resolve_model_directory(model_dir)
-    model_name = str(target.relative_to(MODELS_DIR.resolve()))
+    models_root = _model_root_for_mode(mode)
+    target = _resolve_model_directory(model_dir, mode)
+    model_name = str(target.relative_to(models_root))
 
-    inspection = inspect_one(model_name)
+    inspection = inspect_one(model_name) if models_root == MODELS_DIR.resolve() else inspect_one(model_name, models_root)
     model_kind = str(inspection.get("kind", "unknown") or "unknown")
     raw_model_capabilities = inspection.get("capabilities", []) if isinstance(inspection.get("capabilities"), list) else []
     model_capabilities = {
@@ -8701,6 +9050,14 @@ def switch_model(
         for b in (inspection.get("fallback_backends", []) if isinstance(inspection.get("fallback_backends", []), list) else [])
         if str(b).strip()
     ]
+    try:
+        native_context_length = int(inspection.get("native_context_length") or 0) or None
+    except (TypeError, ValueError):
+        native_context_length = None
+    try:
+        recommended_context_length = int(inspection.get("recommended_context_length") or 8192)
+    except (TypeError, ValueError):
+        recommended_context_length = 8192
     compatible_backends = [
         candidate
         for candidate in SUPPORTED_BACKENDS
@@ -8723,7 +9080,7 @@ def switch_model(
         "chat":   MODELS_DIR / "chat_active_model",
         "intent": MODELS_DIR / "intent_active_model",
         "small":  MODELS_DIR / "small_active_model",
-        "embed":  MODELS_DIR / "embed_active_model",
+        "embed":  EMBED_MODELS_DIR / "embed_active_model",
     }[mode]
 
     slot_backends_before = read_slot_backends()
@@ -8805,16 +9162,61 @@ def switch_model(
         if previous_target != models_root and not previous_target.is_relative_to(models_root):
             raise HTTPException(409, f"active model symlink points outside the managed models directory: {link}")
 
+    runtime_settings_before = read_slot_runtime_settings_state()
+    gpu_assignments_before = read_slot_gpu_assignments()
+    previous_gpu_device = gpu_assignments_before.get(mode)
+    effective_gpu_device = (
+        _normalize_gpu_device(gpu_device, previous_gpu_device)
+        if mode in GPU_ASSIGNABLE_SLOT_MODES
+        else None
+    )
+    gpu_assignment_changed = bool(
+        mode in GPU_ASSIGNABLE_SLOT_MODES
+        and effective_gpu_device != previous_gpu_device
+    )
+    stored_models = runtime_settings_before.get("models", {})
+    stored_slots = runtime_settings_before.get("slots", {})
+    stored_for_model = stored_models.get(model_name) if isinstance(stored_models, dict) else None
+    stored_for_slot = stored_slots.get(mode) if isinstance(stored_slots, dict) else None
+    same_model = previous_target is not None and previous_target.resolve() == target.resolve()
+    if isinstance(stored_for_model, dict):
+        runtime_base = _normalize_runtime_settings(stored_for_model, mode)
+    elif same_model and isinstance(stored_for_slot, dict):
+        runtime_base = _normalize_runtime_settings(stored_for_slot, mode)
+    else:
+        runtime_base = {
+            **DEFAULT_SLOT_RUNTIME_SETTINGS[mode],
+            "max_seq_len": recommended_context_length,
+        }
+    effective_runtime_settings = _normalize_runtime_settings({
+        "max_seq_len": int(requested_context) if requested_context is not None else runtime_base["max_seq_len"],
+        "llama_cpp_parallel": (
+            int(llama_cpp_parallel) if llama_cpp_parallel is not None else runtime_base["llama_cpp_parallel"]
+        ),
+        "llama_cpp_fit": requested_fit if llama_cpp_fit is not None else runtime_base["llama_cpp_fit"],
+    }, mode)
+    context_exceeds_native = bool(
+        native_context_length and effective_runtime_settings["max_seq_len"] > native_context_length
+    )
+
     if normalized_lifecycle_mode == "native" and slot_backend != "tabbyapi":
         raise HTTPException(400, "lifecycle_mode=native requires backend=tabbyapi for the selected slot")
 
     should_try_native = normalized_lifecycle_mode == "native" or (
         normalized_lifecycle_mode == "auto" and slot_backend == "tabbyapi"
     )
+    if gpu_assignment_changed and normalized_lifecycle_mode == "native":
+        raise HTTPException(400, "changing gpu_device requires an engine restart; lifecycle_mode=native cannot move a running process")
+    if gpu_assignment_changed:
+        should_try_native = False
 
     if should_try_native:
         native_load_attempted = True
-        native_load = _tabbyapi_native_load(mode, target, max_seq_len=native_max_seq_len)
+        native_load = _tabbyapi_native_load(
+            mode,
+            target,
+            max_seq_len=effective_runtime_settings["max_seq_len"],
+        )
         if native_load.get("ok"):
             native_load_used = True
         elif normalized_lifecycle_mode == "native":
@@ -8830,6 +9232,9 @@ def switch_model(
     try:
         _make_symlink(link, target)
         set_slot_backend(mode, slot_backend)
+        set_slot_runtime_settings(mode, model_name, effective_runtime_settings)
+        if mode in GPU_ASSIGNABLE_SLOT_MODES and effective_gpu_device is not None:
+            set_slot_gpu_assignment(mode, effective_gpu_device)
         if bounce and not native_load_used:
             bounce_result = _bounce_engine(mode)
         if native_load_used or bounce:
@@ -8851,6 +9256,14 @@ def switch_model(
             set_slot_backend(mode, previous_backend)
         except Exception as rollback_exc:
             rollback_errors.append(f"backend: {rollback_exc}")
+        try:
+            write_slot_runtime_settings_state(runtime_settings_before)
+        except Exception as rollback_exc:
+            rollback_errors.append(f"runtime settings: {rollback_exc}")
+        try:
+            write_slot_gpu_assignments(gpu_assignments_before)
+        except Exception as rollback_exc:
+            rollback_errors.append(f"GPU assignment: {rollback_exc}")
         if bounce and not native_load_used:
             try:
                 rollback_result = _bounce_engine(mode) if previous_target else _stop_engine(mode)
@@ -8858,7 +9271,15 @@ def switch_model(
                 rollback_errors.append(f"engine: {rollback_exc}")
         if native_load_used:
             if previous_target is not None and previous_backend == "tabbyapi":
-                restore_native = _tabbyapi_native_load(mode, previous_target)
+                previous_runtime = _normalize_runtime_settings(
+                    runtime_settings_before.get("slots", {}).get(mode),
+                    mode,
+                )
+                restore_native = _tabbyapi_native_load(
+                    mode,
+                    previous_target,
+                    max_seq_len=previous_runtime["max_seq_len"],
+                )
                 rollback_result = restore_native
                 if not restore_native.get("ok"):
                     rollback_errors.append(f"native restore: {restore_native.get('detail', 'failed')}")
@@ -8896,6 +9317,12 @@ def switch_model(
         "unsupported_reason": unsupported_reason,
         "recommended_backend": recommended_backend if recommended_backend in SUPPORTED_BACKENDS else None,
         "fallback_backends": fallback_backends,
+        "runtime_settings": effective_runtime_settings,
+        "gpu_device": effective_gpu_device,
+        "previous_gpu_device": previous_gpu_device,
+        "native_context_length": native_context_length,
+        "recommended_context_length": recommended_context_length,
+        "context_exceeds_native": context_exceeds_native,
         "lifecycle_mode": normalized_lifecycle_mode,
         "native_load_attempted": native_load_attempted,
         "native_load_used": native_load_used,
@@ -9855,6 +10282,10 @@ class SwitchReq(BaseModel):
     backend: str | None = None  # tgw|vllm|tabbyapi|llamacpp
     lifecycle_mode: str | None = None  # legacy|auto|native
     native_max_seq_len: int | None = None
+    max_seq_len: int | None = Field(default=None, ge=MIN_RUNTIME_CONTEXT, le=MAX_RUNTIME_CONTEXT)
+    llama_cpp_parallel: int | None = Field(default=None, ge=1, le=8)
+    llama_cpp_fit: str | None = None
+    gpu_device: int | None = Field(default=None, ge=0, le=255)
     readiness_timeout_seconds: float | None = None
 
 
@@ -9866,6 +10297,10 @@ class ModelLoadReq(BaseModel):
     backend: str | None = None  # tgw|vllm|tabbyapi|llamacpp
     lifecycle_mode: str | None = "auto"  # legacy|auto|native
     native_max_seq_len: int | None = None
+    max_seq_len: int | None = Field(default=None, ge=MIN_RUNTIME_CONTEXT, le=MAX_RUNTIME_CONTEXT)
+    llama_cpp_parallel: int | None = Field(default=None, ge=1, le=8)
+    llama_cpp_fit: str | None = None
+    gpu_device: int | None = Field(default=None, ge=0, le=255)
     readiness_timeout_seconds: float | None = None
 
 
@@ -9913,9 +10348,23 @@ class Knobs(BaseModel):
     TGW_WEBUI_PORT: str | None = None
     TGW_WEBUI_BIND_HOST: str | None = None
     TGW_WEBUI_PUBLIC_URL: str | None = None
+    SILLYTAVERN_ROOT: str | None = None
+    SILLYTAVERN_PORT: str | None = None
+    SILLYTAVERN_BIND_HOST: str | None = None
+    SILLYTAVERN_PUBLIC_URL: str | None = None
+    OPENCLAW_PORT: str | None = None
+    OPENCLAW_BIND_HOST: str | None = None
+    OPENCLAW_PUBLIC_URL: str | None = None
 
 
 class TgwWebUiConfigReq(BaseModel):
+    model_config = {"protected_namespaces": ()}
+    port: int | None = Field(default=None, ge=1, le=65535)
+    bind_host: str | None = None
+    public_url: str | None = None
+
+
+class SillyTavernConfigReq(BaseModel):
     model_config = {"protected_namespaces": ()}
     port: int | None = Field(default=None, ge=1, le=65535)
     bind_host: str | None = None
@@ -10265,6 +10714,7 @@ def models():
     active = current_links()
     env = read_env()
     provider_models = read_provider_models()
+    runtime_settings_state = read_slot_runtime_settings_state()
 
     # Slot visibility (honour ENABLE_* from .env)
     slots_enabled = {
@@ -10291,6 +10741,12 @@ def models():
         "embed": embed_list,
         "active": active,
         "slot_backends": read_slot_backends(),
+        "slot_runtime_settings": {
+            mode: slot_runtime_settings(mode, _active_model_name_for_mode(mode))
+            for mode in SLOT_MODES
+        },
+        "gpu_assignments": read_slot_gpu_assignments(env),
+        "model_runtime_settings": runtime_settings_state.get("models", {}),
         "slot_endpoints": slot_endpoints,
         "slots_enabled": slots_enabled,
         "meta": meta,
@@ -10300,28 +10756,36 @@ def models():
 @app.post("/switch")
 def switch(req: SwitchReq):
     return switch_model(
-        req.mode,
-        req.model_dir,
-        req.bounce,
-        req.backend,
-        req.lifecycle_mode,
-        req.native_max_seq_len,
-        False,
-        req.readiness_timeout_seconds,
+        mode=req.mode,
+        model_dir=req.model_dir,
+        bounce=req.bounce,
+        backend=req.backend,
+        lifecycle_mode=req.lifecycle_mode,
+        native_max_seq_len=req.native_max_seq_len,
+        require_loaded=False,
+        readiness_timeout_seconds=req.readiness_timeout_seconds,
+        max_seq_len=req.max_seq_len,
+        llama_cpp_parallel=req.llama_cpp_parallel,
+        llama_cpp_fit=req.llama_cpp_fit,
+        gpu_device=req.gpu_device,
     )
 
 
 @app.post("/models/load")
 def model_load(req: ModelLoadReq):
     return switch_model(
-        req.mode,
-        req.model_dir,
-        req.bounce,
-        req.backend,
-        req.lifecycle_mode,
-        req.native_max_seq_len,
-        True,
-        req.readiness_timeout_seconds,
+        mode=req.mode,
+        model_dir=req.model_dir,
+        bounce=req.bounce,
+        backend=req.backend,
+        lifecycle_mode=req.lifecycle_mode,
+        native_max_seq_len=req.native_max_seq_len,
+        require_loaded=True,
+        readiness_timeout_seconds=req.readiness_timeout_seconds,
+        max_seq_len=req.max_seq_len,
+        llama_cpp_parallel=req.llama_cpp_parallel,
+        llama_cpp_fit=req.llama_cpp_fit,
+        gpu_device=req.gpu_device,
     )
 
 
@@ -10359,14 +10823,14 @@ def model_unload(req: ModelUnloadReq):
         "chat": MODELS_DIR / "chat_active_model",
         "intent": MODELS_DIR / "intent_active_model",
         "small": MODELS_DIR / "small_active_model",
-        "embed": MODELS_DIR / "embed_active_model",
+        "embed": EMBED_MODELS_DIR / "embed_active_model",
     }[mode]
     if link.exists() and not link.is_symlink():
         raise HTTPException(409, f"active model path is not a managed symlink: {link}")
     previous_target = _symlink_target(link)
     if previous_target is None:
         raise HTTPException(409, f"no active model is loaded for slot '{mode}'")
-    models_root = MODELS_DIR.resolve()
+    models_root = _model_root_for_mode(mode)
     if previous_target != models_root and not previous_target.is_relative_to(models_root):
         raise HTTPException(409, f"active model symlink points outside the managed models directory: {link}")
 
@@ -13303,11 +13767,27 @@ def inspect_all_models():
 
 @app.get("/vram")
 def vram():
-    """Current GPU VRAM usage from nvidia-smi."""
-    gpus = get_gpu_info()
-    if not gpus:
-        raise HTTPException(503, "nvidia-smi not available")
-    return {"gpus": gpus, "time": datetime.utcnow().isoformat() + "Z"}
+    """Current GPU VRAM usage through the circuit-broken shared collector."""
+    snapshot = _resource_broker().telemetry.snapshot()
+    gpus = [
+        {
+            "index": row.get("physical_index"),
+            "name": row.get("name"),
+            "vram_total_mb": row.get("total_memory_mib"),
+            "vram_used_mb": row.get("used_memory_mib"),
+            "vram_free_mb": row.get("free_memory_mib"),
+            "gpu_util_pct": row.get("utilization_percent"),
+            "telemetry_confidence": row.get("telemetry_confidence"),
+        }
+        for row in snapshot.get("devices", [])
+    ]
+    return {
+        "gpus": gpus,
+        "time": snapshot.get("observed_at") or datetime.utcnow().isoformat() + "Z",
+        "confidence": snapshot.get("confidence"),
+        "provider_error": snapshot.get("provider_error"),
+        "circuit": snapshot.get("circuit"),
+    }
 
 # -----------------------------------------------------------------------------
 # Test helpers (old UI expected these)
@@ -13675,6 +14155,7 @@ def _engine_def(mode: str, env: dict | None = None, provider_models: dict | None
         "llama_cpp_n_gpu_layers": "LLAMA_CPP_N_GPU_LAYERS",
         "llama_cpp_parallel": "LLAMA_CPP_PARALLEL",
         "llama_cpp_tensor_split": "LLAMA_CPP_TENSOR_SPLIT",
+        "llama_cpp_fit": "LLAMA_CPP_FIT",
     }
     resources = {}
     for output_key, env_key in resource_keys.items():
@@ -13686,6 +14167,9 @@ def _engine_def(mode: str, env: dict | None = None, provider_models: dict | None
         ).strip()
         if value:
             resources[output_key] = value
+    active_model = _active_model_name_for_mode(mode_key)
+    runtime_settings = slot_runtime_settings(mode_key, active_model)
+    resources.update(runtime_settings)
     return {
         "mode": mode_key,
         "unit": unit_map[mode_key],
@@ -13694,6 +14178,7 @@ def _engine_def(mode: str, env: dict | None = None, provider_models: dict | None
         "backend": endpoint["backend"],
         "base_source": endpoint["base_source"],
         "resources": resources,
+        "runtime_settings": runtime_settings,
     }
 
 @app.get("/engines/status")
@@ -13719,6 +14204,7 @@ def engines_status(request: Request):
             "systemd": _systemctl_show(unit) if unit else {"error": "SYSTEMD unit not configured"},
             "active": current_links().get(e["mode"]),
             "resources": e.get("resources", {}),
+            "runtime_settings": e.get("runtime_settings", {}),
             "availability": _local_lane_availability(
                 _slot_alias_for_mode(str(e.get("mode", "chat"))),
                 env,
@@ -13734,6 +14220,8 @@ def engines_status(request: Request):
         "small": pack(small),
         "embed": pack(embed),
         "tgw_webui": _tgw_webui_state(env=env, request=request),
+        "sillytavern": _sillytavern_state(env=env, request=request),
+        "openclaw": _openclaw_state(env=env, request=request),
         "time": datetime.utcnow().isoformat() + "Z",
     }
 
@@ -13792,6 +14280,102 @@ def engines_tgw_webui_logs(lines: int = 160):
     if not unit:
         raise HTTPException(400, "SYSTEMD unit not configured for TGW WebUI (SYSTEMD_TGW_WEBUI)")
     return {"ok": True, "mode": "tgw-webui", "unit": unit, "tail": _journal_tail(unit, lines=lines)}
+
+
+@app.post("/engines/version-check")
+def engines_version_check(request: Request):
+    env = read_env()
+    refresh_companion_versions(env)
+    return {
+        "ok": True,
+        "tgw_webui": _tgw_webui_state(env=env, request=request),
+        "sillytavern": _sillytavern_state(env=env, request=request),
+        "time": datetime.utcnow().isoformat() + "Z",
+    }
+
+
+@app.post("/engines/sillytavern/config")
+def engines_sillytavern_config(req: SillyTavernConfigReq, request: Request):
+    effective_env = read_env()
+    local_env = _read_env_file(ENV_PATH)
+    current = _sillytavern_config(effective_env)
+    local_env["SILLYTAVERN_PORT"] = str(req.port if req.port is not None else current["port"])
+    bind_host = (req.bind_host if req.bind_host is not None else current["bind_host"]).strip() or "127.0.0.1"
+    local_env["SILLYTAVERN_BIND_HOST"] = bind_host
+    if req.public_url is not None:
+        public_url = req.public_url.strip()
+        if public_url:
+            local_env["SILLYTAVERN_PUBLIC_URL"] = public_url
+        else:
+            local_env.pop("SILLYTAVERN_PUBLIC_URL", None)
+    write_env(local_env)
+    current_env = read_env()
+    return {
+        "ok": True,
+        "sillytavern": _sillytavern_state(env=current_env, request=request),
+    }
+
+
+@app.get("/engines/sillytavern/status")
+def engines_sillytavern_status(request: Request):
+    env = read_env()
+    return {
+        "ok": True,
+        "sillytavern": _sillytavern_state(env=env, request=request),
+        "time": datetime.utcnow().isoformat() + "Z",
+    }
+
+
+@app.post("/engines/sillytavern/{action}")
+def engines_sillytavern_action(action: str, request: Request):
+    unit = _sillytavern_action(action)
+    env = read_env()
+    return {
+        "ok": True,
+        "mode": "sillytavern",
+        "action": action,
+        "unit": unit,
+        "sillytavern": _sillytavern_state(env=env, request=request),
+    }
+
+
+@app.get("/engines/sillytavern/logs")
+def engines_sillytavern_logs(lines: int = 160):
+    unit = os.getenv("SYSTEMD_SILLYTAVERN", "llm-sillytavern.service")
+    if not unit:
+        raise HTTPException(400, "SYSTEMD unit not configured for SillyTavern (SYSTEMD_SILLYTAVERN)")
+    return {"ok": True, "mode": "sillytavern", "unit": unit, "tail": _journal_tail(unit, lines=lines)}
+
+
+@app.get("/engines/openclaw/status")
+def engines_openclaw_status(request: Request):
+    env = read_env()
+    return {
+        "ok": True,
+        "openclaw": _openclaw_state(env=env, request=request),
+        "time": datetime.utcnow().isoformat() + "Z",
+    }
+
+
+@app.post("/engines/openclaw/{action}")
+def engines_openclaw_action(action: str, request: Request):
+    unit = _openclaw_action(action)
+    env = read_env()
+    return {
+        "ok": True,
+        "mode": "openclaw",
+        "action": action,
+        "unit": unit,
+        "openclaw": _openclaw_state(env=env, request=request),
+    }
+
+
+@app.get("/engines/openclaw/logs")
+def engines_openclaw_logs(lines: int = 160):
+    unit = os.getenv("SYSTEMD_OPENCLAW", "llm-openclaw.service")
+    if not unit:
+        raise HTTPException(400, "SYSTEMD unit not configured for OpenClaw (SYSTEMD_OPENCLAW)")
+    return {"ok": True, "mode": "openclaw", "unit": unit, "tail": _journal_tail(unit, lines=lines)}
 
 
 def _preflight_engine_start(mode: str) -> dict:

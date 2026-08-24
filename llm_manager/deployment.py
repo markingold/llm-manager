@@ -9,11 +9,13 @@ from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 
 from .config_migrations import CONFIG_SCHEMA_VERSION, migrate_provider_models, migrate_provider_policies
+from .resources.registry import WorkloadRegistry
 from .runtime_store import RUNTIME_SCHEMA_VERSION, SQLiteRuntimeStore
 
 REQUIRED_ASSETS = (
     "config/provider_models.json",
     "config/provider_policies.json",
+    "config/resource_registry.json",
     "config/settings.example.env",
     "config/engine-chat.env",
     "config/engine-intent.env",
@@ -22,12 +24,15 @@ REQUIRED_ASSETS = (
     "config/backend-pins.json",
     "systemd/llm-manager-api.service",
     "systemd/llm-manager-engine@.service",
+    "systemd/llm-dual.service",
     "sudoers/llm-manager",
     "run/engine_launcher.py",
     "run/launch_tgw.py",
     "run/launch_vllm.py",
     "run/launch_tabbyapi.py",
     "run/launch_llamacpp.py",
+    "run/launch_dual_runtime.py",
+    "run/launch_sillytavern.py",
     "web/index.html",
     "web/app.js",
     "web/js/api.js",
@@ -78,7 +83,14 @@ def doctor(asset_root: Path) -> dict:
         except Exception as exc:
             errors.append(f"invalid {relative}: {exc}")
 
-    for relative in ("systemd/llm-manager-api.service", "systemd/llm-manager-engine@.service"):
+    resource_registry = _asset_path(asset_root, "config/resource_registry.json")
+    if resource_registry.is_file():
+        try:
+            WorkloadRegistry.load(resource_registry)
+        except Exception as exc:
+            errors.append(f"invalid config/resource_registry.json: {exc}")
+
+    for relative in ("systemd/llm-manager-api.service", "systemd/llm-manager-engine@.service", "systemd/llm-dual.service"):
         path = _asset_path(asset_root, relative)
         if not path.is_file():
             continue
@@ -132,6 +144,7 @@ def bootstrap(
     copies = {
         "config/provider_models.json": config_dir / "provider_models.json",
         "config/provider_policies.json": config_dir / "provider_policies.json",
+        "config/resource_registry.json": config_dir / "resource_registry.json",
         "config/settings.example.env": config_dir / "llm-manager.env.example",
         "config/engine-chat.env": config_dir / "engine-chat.env",
         "config/engine-intent.env": config_dir / "engine-intent.env",
@@ -143,11 +156,20 @@ def bootstrap(
         copies.update({
             "systemd/llm-manager-api.service": systemd_dir / "llm-manager-api.service",
             "systemd/llm-manager-engine@.service": systemd_dir / "llm-manager-engine@.service",
+            "systemd/llm-dual.service": systemd_dir / "llm-dual.service",
         })
     if sudoers_dir is not None:
         copies["sudoers/llm-manager"] = sudoers_dir / "llm-manager"
     if run_dir is not None:
-        for filename in ("engine_launcher.py", "launch_tgw.py", "launch_vllm.py", "launch_tabbyapi.py", "launch_llamacpp.py"):
+        for filename in (
+            "engine_launcher.py",
+            "launch_tgw.py",
+            "launch_vllm.py",
+            "launch_tabbyapi.py",
+            "launch_llamacpp.py",
+            "launch_dual_runtime.py",
+            "launch_sillytavern.py",
+        ):
             copies[f"run/{filename}"] = run_dir / filename
     for relative, destination in copies.items():
         if destination.exists():
