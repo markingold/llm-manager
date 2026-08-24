@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
@@ -419,11 +420,20 @@ class ComponentRegistry:
 
     def refresh(self) -> dict[str, Any]:
         rows: dict[str, dict[str, Any]] = {}
-        for component in self.document["components"]:
+        components = list(self.document["components"])
+        with ThreadPoolExecutor(
+            max_workers=min(8, len(components)),
+            thread_name_prefix="llm-component-probe",
+        ) as executor:
+            futures = {
+                str(component["id"]): (component, executor.submit(self._probe_component, component))
+                for component in components
+            }
+        for component_id, (component, future) in futures.items():
             try:
-                rows[str(component["id"])] = self._probe_component(component)
+                rows[component_id] = future.result()
             except Exception as exc:
-                rows[str(component["id"])] = {
+                rows[component_id] = {
                     "id": component["id"],
                     "label": component["label"],
                     "category": component["category"],
