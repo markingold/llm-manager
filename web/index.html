@@ -356,6 +356,7 @@
       <button class="nav-btn" data-nav-btn="evaluation">Evaluation</button>
       <button class="nav-btn" data-nav-btn="providers-budget">Providers/Budget</button>
       <button class="nav-btn" data-nav-btn="jobs">Jobs</button>
+      <button class="nav-btn" data-nav-btn="setup">Setup</button>
     </div>
     <div class="nav-row">
       <span class="muted">Surface:</span>
@@ -1161,9 +1162,46 @@
         <button id="btnJumpEval">Go to Evaluation View</button>
       </div>
     </section>
+
+    <section data-nav-section="setup" style="display:none">
+      <div class="card" data-surface="read">
+        <h2>Components and host readiness</h2>
+        <div class="muted">
+          Detection is authoritative: only available engines and companion apps appear on operational controls.
+          Managed installs use catalog-pinned revisions, stage on the destination filesystem, and never overwrite an existing path.
+        </div>
+        <div class="row" style="margin-top:10px">
+          <button id="setupRefresh">Refresh detection</button>
+          <span id="setupSummary" class="pill warn">checking…</span>
+        </div>
+      </div>
+      <div id="componentCards" class="grid2" style="margin-top:12px"></div>
+
+      <div class="card" data-surface="mutate" style="margin-top:12px">
+        <h2>Download a pinned Hugging Face model</h2>
+        <div class="muted" style="margin-bottom:10px">
+          Every model receives its own folder. The revision must be a full 40-character commit hash; tokens are read only from the server environment and are never stored in job records.
+        </div>
+        <div class="grid2">
+          <input id="modelDownloadRepo" placeholder="owner/model" />
+          <input id="modelDownloadRevision" placeholder="40-character commit hash" />
+          <input id="modelDownloadName" placeholder="local folder name" />
+          <input id="modelDownloadPatterns" placeholder="optional include globs, comma-separated" />
+        </div>
+        <div class="row" style="margin-top:10px">
+          <button class="btn ok" id="modelDownloadStart">Start staged download</button>
+          <span id="modelDownloadStatus" class="muted"></span>
+        </div>
+      </div>
+
+      <div class="card" data-surface="read" style="margin-top:12px">
+        <h2>Install and download jobs</h2>
+        <div id="managedJobs" class="muted">No managed jobs.</div>
+      </div>
+    </section>
   </main>
 
-  <script type="module" src="app.js?v=20260818_2"></script>
+  <script type="module" src="app.js?v=20260823_1"></script>
 </body>
 
 </html>

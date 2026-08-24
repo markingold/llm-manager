@@ -1,5 +1,5 @@
-import { api } from "../api.js?v=20260818_2";
-import { $, setStatus } from "../ui-core.js?v=20260818_2";
+import { api } from "../api.js?v=20260823_1";
+import { $, setStatus } from "../ui-core.js?v=20260823_1";
 
 const RESOURCE_POLL_INTERVAL_MS = 5000;
 const RESOURCE_HISTORY_LIMIT = 60;

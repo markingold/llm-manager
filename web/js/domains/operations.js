@@ -1,4 +1,4 @@
-import { api } from "../api.js?v=20260818_2";
+import { api } from "../api.js?v=20260823_1";
 import {
   $,
   setStatus,
@@ -9,15 +9,16 @@ import {
   fmtEngineMeta,
   setSelectOptions,
   setEngineButtonStates,
-} from "../ui-core.js?v=20260818_2";
-import { refreshEvalPanel } from "./evaluation.js?v=20260818_2";
-import { refreshRouterPanel } from "./router.js?v=20260818_2";
+} from "../ui-core.js?v=20260823_1";
+import { refreshEvalPanel } from "./evaluation.js?v=20260823_1";
+import { refreshRouterPanel } from "./router.js?v=20260823_1";
 
 const UI_BUILD = "phase-a-ops-v5";
 const MAX_CONVERSION_ROWS = 30;
 
 let MODEL_CACHE = null;
 let ENGINE_STATUS_CACHE = null;
+let COMPONENT_CACHE = null;
 
 const SLOT_UI = {
   chat: {
@@ -74,7 +75,28 @@ const BACKEND_CAPABILITIES = {
   },
 };
 
-const KNOWN_BACKENDS = Object.keys(BACKEND_CAPABILITIES);
+let KNOWN_BACKENDS = Object.keys(BACKEND_CAPABILITIES);
+
+
+function componentRow(componentId) {
+  return COMPONENT_CACHE?.components?.[componentId] || null;
+}
+
+
+function applyInstalledComponentVisibility() {
+  const mapping = [
+    ["textgen", "engineTgwWebUi", "tgwHealthBubble"],
+    ["sillytavern", "engineSillyTavern", "sillyHealthBubble"],
+    ["openclaw", "engineOpenClaw", "openClawHealthBubble"],
+  ];
+  for (const [componentId, cardId, bubbleId] of mapping) {
+    const installed = Boolean(componentRow(componentId)?.installed);
+    const card = $(cardId);
+    const bubble = $(bubbleId);
+    if (card) card.style.display = installed ? "" : "none";
+    if (bubble) bubble.style.display = installed ? "" : "none";
+  }
+}
 
 
 function normalizeBackendName(raw) {
@@ -697,10 +719,11 @@ function renderTgwWebUiControls(tgw) {
   const unit = tgw.unit || "(unit unknown)";
   metaEl.textContent = `${unit} | bind=${tgw.bind_host}:${tgw.port} | launch=${launchUrl}`;
 
-  startBtn.disabled = false;
-  stopBtn.disabled = false;
-  restartBtn.disabled = false;
-  logsBtn.disabled = false;
+  const configured = Boolean(tgw.service_configured);
+  startBtn.disabled = !configured;
+  stopBtn.disabled = !configured;
+  restartBtn.disabled = !configured;
+  logsBtn.disabled = !configured;
   openBtn.disabled = !tgw.launch_url;
 }
 
@@ -719,6 +742,7 @@ function renderCompanionControls(kind, state) {
   const metaEl = $(`${prefix}Meta`);
   if (!stateEl || !metaEl) return;
   const installed = Boolean(state?.install_dir_exists ?? state?.installed ?? true);
+  const configured = Boolean(state?.service_configured);
   const active = Boolean(state?.active || state?.active_state === "active");
   const healthy = active && state?.listening !== false;
   stateEl.textContent = !installed ? "NOT INSTALLED" : healthy ? "ON" : active ? "STARTING" : "STOPPED";
@@ -728,7 +752,7 @@ function renderCompanionControls(kind, state) {
     : "Status unavailable.";
   for (const action of ["Start", "Stop", "Restart", "Logs"]) {
     const button = $(`${prefix}${action}`);
-    if (button) button.disabled = !installed;
+    if (button) button.disabled = !installed || !configured;
   }
   const open = $(`${prefix}Open`);
   if (open) open.disabled = !healthy || !state?.launch_url;
@@ -766,6 +790,7 @@ function switchRuntimePayload(mode) {
 async function refreshModels() {
   const m = await api("/models");
   MODEL_CACHE = m;
+  KNOWN_BACKENDS = Array.isArray(m.available_backends) ? [...m.available_backends] : [];
 
   const activeChat = basename(m.active?.chat);
   const activeIntent = basename(m.active?.intent);
@@ -804,10 +829,15 @@ export async function refreshAll() {
       apiBubble.className = "pill ok";
     }
 
+    COMPONENT_CACHE = await api("/components");
+    applyInstalledComponentVisibility();
     await refreshModels();
 
     const s = await api("/engines/status");
     ENGINE_STATUS_CACHE = s;
+    if (s.tgw_webui) s.tgw_webui.installed = Boolean(componentRow("textgen")?.installed);
+    if (s.sillytavern) s.sillytavern.installed = Boolean(componentRow("sillytavern")?.installed);
+    if (s.openclaw) s.openclaw.installed = Boolean(componentRow("openclaw")?.installed);
 
     $("chatMeta").textContent = fmtEngineMeta(s.chat);
     $("intentMeta").textContent = fmtEngineMeta(s.intent);
