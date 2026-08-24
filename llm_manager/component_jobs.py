@@ -238,11 +238,19 @@ class ManagedJobRunner:
         if not component.get("installable"):
             raise ManagedJobError(f"component {component_id} is not installable by llm-manager")
         installer = component.get("installer") or {}
-        stable = (self.engines_root / str(installer.get("directory") or "")).resolve()
+        stable = self.engines_root / str(installer.get("directory") or "")
         if stable.exists() or stable.is_symlink():
             raise ManagedJobError(
                 f"{component_id} already has an install path; managed installers never overwrite existing software"
             )
+        snapshot = self.registry.refresh()
+        missing = [
+            prerequisite
+            for prerequisite in component.get("requires", [])
+            if not snapshot.get("components", {}).get(prerequisite, {}).get("available")
+        ]
+        if missing:
+            raise ManagedJobError(f"missing or incompatible prerequisites: {', '.join(missing)}")
         payload = {
             "component_id": component_id,
             "revision": installer.get("revision"),
@@ -485,16 +493,28 @@ class ManagedJobRunner:
             versions_root.mkdir(parents=True, exist_ok=True)
             identity = revision[:12] if revision else re.sub(r"[^A-Za-z0-9._-]", "-", str(installer.get("package") or job_id))
             version_target = versions_root / f"{component['id']}-{identity}"
-            if version_target.exists() or version_target.is_symlink():
-                raise ManagedJobError("the pinned component version is already present but not activated")
             if stable.exists() or stable.is_symlink():
                 raise ManagedJobError("the stable component path appeared during installation; refusing to overwrite it")
-            os.replace(source, version_target)
+            reused_verified_version = version_target.is_dir() and not version_target.is_symlink()
+            if reused_verified_version:
+                # A prior attempt may have completed promotion of the immutable
+                # version but failed before creating the stable link. That path is
+                # safe to reuse; it was only created after install/smoke checks.
+                shutil.rmtree(source, ignore_errors=True)
+            elif version_target.exists() or version_target.is_symlink():
+                raise ManagedJobError("the pinned component version path exists in an unsafe form")
+            else:
+                os.replace(source, version_target)
             temporary_link = self.engines_root / f".{stable.name}.{job_id}.tmp"
             temporary_link.symlink_to(version_target, target_is_directory=True)
             os.replace(temporary_link, stable)
             self.registry.refresh_async()
-            return {"component_id": component["id"], "path": str(stable), "version_path": str(version_target)}
+            return {
+                "component_id": component["id"],
+                "path": str(stable),
+                "version_path": str(version_target),
+                "reused_verified_version": reused_verified_version,
+            }
         finally:
             shutil.rmtree(staging_root, ignore_errors=True)
 

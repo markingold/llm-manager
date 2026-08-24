@@ -27,6 +27,30 @@
       "installable": false
     },
     {
+      "id": "npm",
+      "label": "npm",
+      "category": "prerequisite",
+      "description": "Locked Node dependency installer used by SillyTavern.",
+      "probe": {"kind": "command", "names": ["npm"], "version_args": ["--version"]},
+      "installable": false
+    },
+    {
+      "id": "corepack",
+      "label": "Corepack",
+      "category": "prerequisite",
+      "description": "Pinned package-manager launcher used for OpenClaw's pnpm lockfile.",
+      "probe": {"kind": "command", "names": ["corepack"], "version_args": ["--version"]},
+      "installable": false
+    },
+    {
+      "id": "python-venv",
+      "label": "Python venv support",
+      "category": "prerequisite",
+      "description": "Standard-library virtual environment support used for isolated Python components.",
+      "probe": {"kind": "command", "names": ["python3"], "version_args": ["-m", "venv", "--help"]},
+      "installable": false
+    },
+    {
       "id": "cmake",
       "label": "CMake",
       "category": "prerequisite",
@@ -48,8 +72,9 @@
       "category": "inference_backend",
       "description": "Direct GGUF serving through llama-server.",
       "provides": {"backends": ["llamacpp"], "tasks": ["chat", "completions"], "model_kinds": ["gguf"]},
-      "backend": {"name": "llamacpp", "readiness_path": "/v1/models", "readiness_shape": "openai_list", "served_model_id": "model_directory", "launcher": "launch_llamacpp.py"},
+      "backend": {"name": "llamacpp", "readiness_path": "/v1/models", "readiness_shape": "openai_list", "served_model_id": "model_directory", "launcher": "launch_llamacpp.py", "ui_features": ["slot_test", "no_thinking"]},
       "probe": {"kind": "backend", "backend": "llamacpp"},
+      "requires": ["git", "cmake", "nvidia-runtime"],
       "installable": true,
       "installer": {"kind": "llamacpp", "repository": "https://github.com/ggml-org/llama.cpp.git", "revision": "b06aa774c03dbbb624e726664b714a57d1f49815", "directory": "llama.cpp-src", "disk_required_mib": 8192}
     },
@@ -59,8 +84,9 @@
       "category": "inference_backend",
       "description": "OpenAI-compatible serving for Transformers, embeddings, classification, reranking, and LoRA.",
       "provides": {"backends": ["vllm"], "tasks": ["chat", "completions", "embeddings", "classification", "reranking"], "model_kinds": ["transformers", "awq", "gptq", "lora"]},
-      "backend": {"name": "vllm", "readiness_path": "/v1/models", "readiness_shape": "openai_list", "served_model_id": "model_directory_or_adapter", "launcher": "launch_vllm.py"},
+      "backend": {"name": "vllm", "readiness_path": "/v1/models", "readiness_shape": "openai_list", "served_model_id": "model_directory_or_adapter", "launcher": "launch_vllm.py", "ui_features": ["slot_test"]},
       "probe": {"kind": "backend", "backend": "vllm"},
+      "requires": ["python", "python-venv", "nvidia-runtime"],
       "installable": true,
       "installer": {"kind": "python-package", "package": "vllm==0.11.0", "directory": "vllm-env", "disk_required_mib": 16384}
     },
@@ -70,8 +96,9 @@
       "category": "inference_backend",
       "description": "Text generation API and optional standalone WebUI.",
       "provides": {"backends": ["tgw"], "companions": ["tgw-webui"], "tasks": ["chat", "completions"], "model_kinds": ["exl3", "gguf", "transformers"]},
-      "backend": {"name": "tgw", "readiness_path": "/v1/models", "readiness_shape": "openai_list", "served_model_id": "model_directory", "launcher": "launch_tgw.py"},
+      "backend": {"name": "tgw", "readiness_path": "/v1/models", "readiness_shape": "openai_list", "served_model_id": "model_directory", "launcher": "launch_tgw.py", "ui_features": ["slot_test", "no_thinking"]},
       "probe": {"kind": "backend", "backend": "tgw"},
+      "requires": ["git", "python", "python-venv", "nvidia-runtime"],
       "installable": true,
       "installer": {"kind": "git-python", "repository": "https://github.com/oobabooga/text-generation-webui.git", "revision": "ed888c71f221df552750e1834b3654abab8ae345", "directory": "text-generation-webui", "requirements": "requirements/full/requirements.txt", "disk_required_mib": 16384}
     },
@@ -81,8 +108,9 @@
       "category": "inference_backend",
       "description": "Pinned advanced EXL2/EXL3 backend; treated as experimental rolling-release software.",
       "provides": {"backends": ["tabbyapi"], "tasks": ["chat", "completions"], "model_kinds": ["exl2", "exl3"]},
-      "backend": {"name": "tabbyapi", "readiness_path": "/v1/model", "readiness_shape": "current_model", "served_model_id": "model_directory", "launcher": "launch_tabbyapi.py"},
+      "backend": {"name": "tabbyapi", "readiness_path": "/v1/model", "readiness_shape": "current_model", "served_model_id": "model_directory", "launcher": "launch_tabbyapi.py", "ui_features": ["slot_test"]},
       "probe": {"kind": "backend", "backend": "tabbyapi"},
+      "requires": ["git", "python", "python-venv", "nvidia-runtime"],
       "installable": true,
       "experimental": true,
       "installer": {"kind": "git-python", "repository": "https://github.com/theroyallab/tabbyAPI.git", "revision": "857f9e21dde2b7f10551ed5c5b9845e129b41e6a", "directory": "tabbyapi-src", "requirements": "requirements.txt", "disk_required_mib": 12288}
@@ -94,6 +122,7 @@
       "description": "Chat frontend managed as an optional companion service.",
       "provides": {"companions": ["sillytavern"]},
       "probe": {"kind": "directory", "directory": "SillyTavern", "entrypoint": "server.js", "unit_env": "SYSTEMD_SILLYTAVERN", "default_unit": "llm-sillytavern.service"},
+      "requires": ["git", "node", "npm"],
       "installable": true,
       "installer": {"kind": "git-node", "repository": "https://github.com/SillyTavern/SillyTavern.git", "revision": "8172dcd0ee672d3cd9a5e5f7af134f91a45cd2b8", "directory": "SillyTavern", "package_manager": "npm", "disk_required_mib": 4096}
     },
@@ -104,6 +133,7 @@
       "description": "Agent gateway and Control UI managed as an optional companion service.",
       "provides": {"companions": ["openclaw"]},
       "probe": {"kind": "directory", "directory": "openclaw", "entrypoint": "openclaw.mjs", "unit_env": "SYSTEMD_OPENCLAW", "default_unit": "llm-openclaw.service"},
+      "requires": ["git", "node", "corepack"],
       "installable": true,
       "installer": {"kind": "git-node", "repository": "https://github.com/openclaw/openclaw.git", "revision": "0790d9f593ad30c940ed93b5872a8cf6d6f3cf8c", "directory": "openclaw", "package_manager": "pnpm", "build_command": ["pnpm", "build"], "disk_required_mib": 8192}
     },
@@ -114,6 +144,7 @@
       "description": "Pinned model snapshot and file downloader.",
       "provides": {"tools": ["model-download"]},
       "probe": {"kind": "python_module", "module": "huggingface_hub", "commands": ["hf", "huggingface-cli"]},
+      "requires": ["python", "python-venv"],
       "installable": true,
       "installer": {"kind": "python-package", "package": "huggingface-hub==0.36.2", "directory": "huggingface-env", "disk_required_mib": 2048}
     },
@@ -124,6 +155,7 @@
       "description": "Pinned EXL2 conversion and backend toolchain.",
       "provides": {"tools": ["exl2-conversion"]},
       "probe": {"kind": "directory", "directory": "exllamav2", "entrypoint": "setup.py"},
+      "requires": ["git", "python", "python-venv", "nvidia-runtime"],
       "installable": true,
       "installer": {"kind": "git-python", "repository": "https://github.com/turboderp/exllamav2.git", "revision": "2ca8281c3178bc3f2aad4f87432ded146bb82acc", "directory": "exllamav2", "editable": true, "disk_required_mib": 8192}
     },
@@ -134,6 +166,7 @@
       "description": "Pinned EXL3 conversion toolchain.",
       "provides": {"tools": ["exl3-conversion"]},
       "probe": {"kind": "directory", "directory": "exllamav3", "entrypoint": "setup.py"},
+      "requires": ["git", "python", "python-venv", "nvidia-runtime"],
       "installable": true,
       "installer": {"kind": "git-python", "repository": "https://github.com/turboderp-org/exllamav3.git", "revision": "2d58a3cf357e8f0415724a9a467019d4e8cfdc4a", "directory": "exllamav3", "editable": true, "disk_required_mib": 8192}
     },

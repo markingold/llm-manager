@@ -56,30 +56,32 @@ const SLOT_UI = {
   },
 };
 
-const BACKEND_CAPABILITIES = {
-  tgw: {
-    supportsSlotTest: true,
-    supportsNoThinking: true,
-  },
-  vllm: {
-    supportsSlotTest: true,
-    supportsNoThinking: false,
-  },
-  tabbyapi: {
-    supportsSlotTest: true,
-    supportsNoThinking: false,
-  },
-  llamacpp: {
-    supportsSlotTest: true,
-    supportsNoThinking: true,
-  },
-};
-
-let KNOWN_BACKENDS = Object.keys(BACKEND_CAPABILITIES);
+let BACKEND_CAPABILITIES = {};
+let KNOWN_BACKENDS = [];
 
 
 function componentRow(componentId) {
   return COMPONENT_CACHE?.components?.[componentId] || null;
+}
+
+
+function updateBackendCapabilities(snapshot) {
+  const capabilities = {};
+  for (const component of Object.values(snapshot?.components || {})) {
+    const backend = component?.backend;
+    const name = normalizeBackendName(backend?.name || "");
+    if (!name || name === "unknown") continue;
+    const features = Array.isArray(backend.ui_features) ? backend.ui_features : [];
+    const tasks = Array.isArray(component?.provides?.tasks) ? component.provides.tasks : [];
+    capabilities[name] = {
+      supportsSlotTest: features.includes("slot_test") && tasks.includes("chat"),
+      supportsNoThinking: features.includes("no_thinking"),
+    };
+  }
+  BACKEND_CAPABILITIES = capabilities;
+  KNOWN_BACKENDS = Array.isArray(snapshot?.available?.backends)
+    ? [...snapshot.available.backends].filter((name) => Boolean(capabilities[name]))
+    : [];
 }
 
 
@@ -830,6 +832,7 @@ export async function refreshAll() {
     }
 
     COMPONENT_CACHE = await api("/components");
+    updateBackendCapabilities(COMPONENT_CACHE);
     applyInstalledComponentVisibility();
     await refreshModels();
 

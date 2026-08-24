@@ -25,7 +25,8 @@ def test_component_catalog_is_versioned_and_uses_immutable_git_pins():
 
 def test_component_catalog_rejects_movable_git_revision(tmp_path: Path):
     document = json.loads((ROOT / "config/component_registry.json").read_text())
-    document["components"][5]["installer"]["revision"] = "main"
+    component = next(row for row in document["components"] if row["id"] == "llamacpp")
+    component["installer"]["revision"] = "main"
     path = tmp_path / "components.json"
     path.write_text(json.dumps(document))
     with pytest.raises(ComponentRegistryError, match="immutable Git revision"):

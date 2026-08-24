@@ -39,6 +39,8 @@ def isolated_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     server.EVAL_SCHEDULER_STOP_EVENT.set()
     server.EVAL_SCHEDULER_STARTED = False
     server.RUNTIME_STORE_CACHE = None
+    server.COMPONENT_REGISTRY_CACHE = None
+    server.COMPONENT_JOB_RUNNER_CACHE = None
 
     with server.JOB_LOCK:
         for fd in server.JOB_PIDFDS.values():
@@ -67,5 +69,7 @@ def isolated_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         server.JOB_PIDFDS.clear()
         server.JOB_IDENTITIES.clear()
     server.RUNTIME_STORE_CACHE = None
+    server.COMPONENT_REGISTRY_CACHE = None
+    server.COMPONENT_JOB_RUNNER_CACHE = None
     server.EVAL_SCHEDULER_STOP_EVENT.set()
     server.EVAL_SCHEDULER_STARTED = False

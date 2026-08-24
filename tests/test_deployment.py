@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
+from types import SimpleNamespace
 
 from llm_manager import deployment
 
@@ -39,3 +41,38 @@ def test_source_deployment_assets_pass_doctor_and_bootstrap(tmp_path: Path):
     second = deployment.bootstrap(source_root, home, config_dir, web_dir, systemd_dir, sudoers_dir, run_dir)
     assert str(config_dir / "provider_models.json") in second["skipped_existing"]
     assert (web_dir / "index.html").read_text() == "operator-owned"
+
+
+def test_bootstrap_can_assign_runtime_and_config_ownership(
+    tmp_path: Path, monkeypatch,
+):
+    source_root = Path(__file__).resolve().parents[1]
+    ownership_calls: list[tuple[Path, int, int]] = []
+    monkeypatch.setattr(
+        deployment.pwd,
+        "getpwnam",
+        lambda name: SimpleNamespace(pw_uid=1234, pw_gid=5678) if name == "llm-manager" else None,
+    )
+    monkeypatch.setattr(
+        deployment.os,
+        "chown",
+        lambda path, uid, gid: ownership_calls.append((Path(path), uid, gid)),
+    )
+    home = tmp_path / "home"
+    config = tmp_path / "etc"
+    result = deployment.bootstrap(
+        source_root,
+        home,
+        config,
+        tmp_path / "web",
+        None,
+        None,
+        None,
+        "llm-manager",
+    )
+    assert result["ok"] is True
+    assert (home, 1234, 5678) in ownership_calls
+    assert (config, 0, 5678) in ownership_calls
+    assert os.stat(config).st_mode & 0o777 == 0o770
+    assert os.stat(config / "provider_models.json").st_mode & 0o777 == 0o660
+    assert os.stat(config / "component_registry.json").st_mode & 0o777 == 0o640

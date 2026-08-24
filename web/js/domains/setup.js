@@ -47,6 +47,11 @@ function renderComponents(snapshot) {
     );
     detail.style.marginTop = "8px";
     card.append(heading, statusRow, description, detail);
+    if (Array.isArray(component.requires) && component.requires.length) {
+      const prerequisites = node("div", `requires: ${component.requires.join(", ")}`, "muted mono");
+      prerequisites.style.marginTop = "6px";
+      card.appendChild(prerequisites);
+    }
 
     if (component.installable && !component.installed) {
       const actions = node("div", "", "row");

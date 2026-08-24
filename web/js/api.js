@@ -13,7 +13,8 @@ export async function api(path, opts = {}) {
   try { json = JSON.parse(text); } catch (_) { }
 
   if (!res.ok) {
-    const detail = json?.detail || json?.message || text || "";
+    const rawDetail = json?.detail || json?.message || text || "";
+    const detail = typeof rawDetail === "string" ? rawDetail : JSON.stringify(rawDetail);
     throw new Error(`HTTP ${res.status}${detail ? `: ${detail}` : ""}`);
   }
   return json ?? text;

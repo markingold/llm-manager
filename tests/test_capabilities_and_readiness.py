@@ -102,7 +102,12 @@ def test_vllm_availability_requires_a_successful_module_import(monkeypatch: pyte
     assert server._vllm_backend_available() is True
 
 
-def test_models_lists_supported_chat_models_for_unloaded_intent_slot():
+def test_models_lists_supported_chat_models_for_unloaded_intent_slot(monkeypatch):
+    monkeypatch.setattr(
+        server,
+        "_component_snapshot",
+        lambda **_: {"available": {"backends": ["llamacpp", "tgw", "vllm"]}, "refreshing": False},
+    )
     chat = _model("general-chat")
     lora = _model("lora_legacy-intent")
     (lora / "adapter_config.json").write_text("{}")
@@ -153,7 +158,12 @@ def test_inspector_uses_authoritative_exllama_metadata_and_current_tgw_loaders()
     assert server._backend_supports_model_kind("tgw", "awq") is False
 
 
-def test_models_lists_multimodal_exl3_checkpoint_as_chat_capable():
+def test_models_lists_multimodal_exl3_checkpoint_as_chat_capable(monkeypatch):
+    monkeypatch.setattr(
+        server,
+        "_component_snapshot",
+        lambda **_: {"available": {"backends": ["tgw"]}, "refreshing": False},
+    )
     model = _model("qwen-multimodal-exl3", {
         "architectures": ["Qwen3_5ForConditionalGeneration"],
         "quantization_config": {"quant_method": "exl3"},

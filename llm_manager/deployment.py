@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import pwd
 import shutil
 import sys
 import tempfile
@@ -164,13 +166,28 @@ def bootstrap(
     systemd_dir: Path | None = None,
     sudoers_dir: Path | None = None,
     run_dir: Path | None = None,
+    service_user: str | None = None,
 ) -> dict:
     created: list[str] = []
     skipped: list[str] = []
+    home.mkdir(parents=True, exist_ok=True)
+    service_identity: tuple[int, int] | None = None
+    if service_user:
+        try:
+            account = pwd.getpwnam(service_user)
+        except KeyError as exc:
+            raise ValueError(f"service user does not exist: {service_user}") from exc
+        service_identity = (account.pw_uid, account.pw_gid)
     extra_dirs = [path for path in (systemd_dir, sudoers_dir, run_dir) if path is not None]
     for path in (home / "run/state", home / "run/logs", home / "secrets", home / "openclaw", config_dir, web_dir, *extra_dirs):
         path.mkdir(parents=True, exist_ok=True)
     (home / "secrets").chmod(0o700)
+    home_owned_dirs = (home, home / "run", home / "run/state", home / "run/logs", home / "secrets", home / "openclaw")
+    if service_identity:
+        for path in home_owned_dirs:
+            os.chown(path, *service_identity)
+        config_dir.chmod(0o770)
+        os.chown(config_dir, 0, service_identity[1])
 
     copies = {
         "config/provider_models.json": config_dir / "provider_models.json",
@@ -217,6 +234,13 @@ def bootstrap(
             destination.chmod(0o755 if relative.startswith("run/") else 0o644)
         else:
             destination.chmod(0o640)
+        if service_identity and destination.parent == config_dir:
+            os.chown(destination, 0, service_identity[1])
+            destination.chmod(
+                0o660
+                if destination.name in {"provider_models.json", "provider_policies.json"}
+                else 0o640
+            )
         created.append(str(destination))
 
     source_web = _asset_path(asset_root, "web")
@@ -247,6 +271,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--sudoers-dir", type=Path, default=Path("/etc/sudoers.d"))
     parser.add_argument("--run-dir", type=Path, default=Path("/usr/share/llm-manager/run"))
     parser.add_argument("--engines-root", type=Path, default=Path("/srv/2bananas/engines"))
+    parser.add_argument("--service-user", default=None)
     args = parser.parse_args(argv)
     asset_root = (args.asset_root or default_asset_root()).resolve()
     result = (
@@ -260,6 +285,7 @@ def main(argv: list[str] | None = None) -> None:
             args.systemd_dir,
             args.sudoers_dir,
             args.run_dir,
+            args.service_user,
         )
     )
     print(json.dumps(result, indent=2, sort_keys=True))

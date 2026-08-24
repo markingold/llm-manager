@@ -67,3 +67,22 @@ def test_resource_gpu_history_is_lightweight_and_tab_scoped():
     assert "document.hidden" in resources
     assert 'window.addEventListener("llm-manager:navigation"' in resources
     assert 'new CustomEvent("llm-manager:navigation"' in shell
+
+
+def test_setup_surface_and_backend_choices_are_component_driven():
+    index = (WEB / "index.html").read_text()
+    setup = (WEB / "js" / "domains" / "setup.js").read_text()
+    operations = (WEB / "js" / "domains" / "operations.js").read_text()
+    for element_id in (
+        "componentCards",
+        "setupRefresh",
+        "modelDownloadRepo",
+        "modelDownloadRevision",
+        "modelDownloadName",
+        "managedJobs",
+    ):
+        assert f'id="{element_id}"' in index
+    assert 'api("/components")' in setup
+    assert 'api("/models/downloads"' in setup
+    assert "updateBackendCapabilities(COMPONENT_CACHE)" in operations
+    assert "ui_features" in operations

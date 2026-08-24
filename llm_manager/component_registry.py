@@ -27,6 +27,8 @@ COMPONENT_CATEGORIES = {
     "toolchain",
     "external_runtime",
 }
+INSTALLER_KINDS = {"llamacpp", "git-node", "git-python", "python-package"}
+SAFE_PACKAGE_RE = re.compile(r"^[A-Za-z0-9_.-]+==[A-Za-z0-9_.+-]+$")
 
 
 class ComponentRegistryError(ValueError):
@@ -95,6 +97,21 @@ def validate_component_document(document: dict[str, Any]) -> dict[str, Any]:
             if not COMPONENT_ID_RE.fullmatch(backend_name) or backend_name in backend_names:
                 raise ComponentRegistryError(f"invalid or duplicate backend name: {backend_name!r}")
             backend_names.add(backend_name)
+            if not str(backend.get("readiness_path") or "").startswith("/"):
+                raise ComponentRegistryError(f"component {component_id} has an invalid readiness path")
+            if not str(backend.get("launcher") or "") or Path(str(backend["launcher"])).name != str(backend["launcher"]):
+                raise ComponentRegistryError(f"component {component_id} has an unsafe launcher")
+            if not str(backend.get("served_model_id") or ""):
+                raise ComponentRegistryError(f"component {component_id} requires a served-model identity rule")
+            if not isinstance(backend.get("ui_features", []), list):
+                raise ComponentRegistryError(f"component {component_id} ui_features must be a list")
+        provides = row.get("provides")
+        if provides is not None:
+            if not isinstance(provides, dict) or any(
+                not isinstance(provides.get(key, []), list)
+                for key in ("backends", "companions", "tasks", "model_kinds", "tools")
+            ):
+                raise ComponentRegistryError(f"component {component_id} provides fields must be lists")
         if bool(row.get("installable")):
             installer = row.get("installer")
             if not isinstance(installer, dict):
@@ -105,9 +122,21 @@ def validate_component_document(document: dict[str, Any]) -> dict[str, Any]:
                 raise ComponentRegistryError(
                     f"component {component_id} must pin a full immutable Git revision"
                 )
+            if str(installer.get("kind") or "") not in INSTALLER_KINDS:
+                raise ComponentRegistryError(f"component {component_id} has an unsupported installer kind")
+            repository = str(installer.get("repository") or "")
+            if repository and not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git", repository):
+                raise ComponentRegistryError(f"component {component_id} repository is not an approved GitHub HTTPS URL")
+            package = str(installer.get("package") or "")
+            if package and not SAFE_PACKAGE_RE.fullmatch(package):
+                raise ComponentRegistryError(f"component {component_id} package must use an exact safe version pin")
             directory = str(installer.get("directory") or "")
             if not directory or Path(directory).name != directory or directory in {".", ".."}:
                 raise ComponentRegistryError(f"component {component_id} has an unsafe install directory")
+    for row in rows:
+        requires = row.get("requires", [])
+        if not isinstance(requires, list) or any(str(value) not in seen for value in requires):
+            raise ComponentRegistryError(f"component {row['id']} has invalid prerequisite references")
     return document
 
 
@@ -376,6 +405,8 @@ class ComponentRegistry:
             "experimental": bool(component.get("experimental")),
             "external_owner": component.get("external_owner"),
             "provides": component.get("provides") or {},
+            "requires": component.get("requires") or [],
+            "backend": component.get("backend"),
             "root": runtime.get("root"),
             "unit": runtime.get("unit"),
             "executable": runtime.get("executable"),
@@ -387,10 +418,29 @@ class ComponentRegistry:
         }
 
     def refresh(self) -> dict[str, Any]:
-        rows = {
-            str(component["id"]): self._probe_component(component)
-            for component in self.document["components"]
-        }
+        rows: dict[str, dict[str, Any]] = {}
+        for component in self.document["components"]:
+            try:
+                rows[str(component["id"])] = self._probe_component(component)
+            except Exception as exc:
+                rows[str(component["id"])] = {
+                    "id": component["id"],
+                    "label": component["label"],
+                    "category": component["category"],
+                    "description": component.get("description"),
+                    "state": "broken",
+                    "installed": False,
+                    "available": False,
+                    "configured": None,
+                    "compatible": False,
+                    "installable": bool(component.get("installable")),
+                    "experimental": bool(component.get("experimental")),
+                    "external_owner": component.get("external_owner"),
+                    "provides": component.get("provides") or {},
+                    "backend": component.get("backend"),
+                    "detail": f"probe failed: {str(exc)[:500]}",
+                    "checked_at": utc_now(),
+                }
         with self._lock:
             self._cache = rows
             import time
