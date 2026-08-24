@@ -1,6 +1,6 @@
-import { api } from "../api.js?v=20260727_1";
-import { $, setOut, setBudgetBanner } from "../ui-core.js?v=20260727_1";
-import { pickFlaggedModels, updateBudgetBannerFromSnapshot } from "./providers-budget.js?v=20260727_1";
+import { api } from "../api.js?v=20260818_2";
+import { $, setOut, setBudgetBanner } from "../ui-core.js?v=20260818_2";
+import { pickFlaggedModels, updateBudgetBannerFromSnapshot } from "./providers-budget.js?v=20260818_2";
 
 function parseCsvList(value) {
   return String(value || "")

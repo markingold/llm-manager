@@ -25,3 +25,45 @@ def test_dashboard_module_graph_uses_one_cache_version():
             target = (module_file.parent / import_path).resolve()
             assert target.is_relative_to(WEB.resolve())
             assert target.is_file(), f"missing dashboard module: {target}"
+
+
+def test_dashboard_exposes_runtime_controls_and_service_health_bubbles():
+    index = (WEB / "index.html").read_text()
+    operations = (WEB / "js" / "domains" / "operations.js").read_text()
+
+    for element_id in (
+        "apiHealthBubble",
+        "tgwHealthBubble",
+        "sillyHealthBubble",
+        "openClawHealthBubble",
+        "chatContextPreset",
+        "chatContextValue",
+        "chatParallel",
+        "chatFit",
+        "chatGpu",
+        "intentGpu",
+        "smallGpu",
+        "intentContextValue",
+        "smallContextValue",
+    ):
+        assert f'id="{element_id}"' in index
+
+    for request_field in ("max_seq_len", "llama_cpp_parallel", "llama_cpp_fit", "gpu_device"):
+        assert request_field in operations
+
+
+def test_resource_gpu_history_is_lightweight_and_tab_scoped():
+    index = (WEB / "index.html").read_text()
+    resources = (WEB / "js" / "domains" / "resources.js").read_text()
+    shell = (WEB / "js" / "domains" / "shell.js").read_text()
+
+    for element_id in ("resourceGpuChartStatus", "resourceGpuCharts"):
+        assert f'id="{element_id}"' in index
+
+    assert "VRAM used" in index
+    assert "GPU activity" in index
+    assert "RESOURCE_POLL_INTERVAL_MS = 5000" in resources
+    assert 'api("/resources/topology")' in resources
+    assert "document.hidden" in resources
+    assert 'window.addEventListener("llm-manager:navigation"' in resources
+    assert 'new CustomEvent("llm-manager:navigation"' in shell

@@ -1,4 +1,4 @@
-import { api } from "../api.js?v=20260727_1";
+import { api } from "../api.js?v=20260818_2";
 import {
   $,
   setStatus,
@@ -9,11 +9,11 @@ import {
   fmtEngineMeta,
   setSelectOptions,
   setEngineButtonStates,
-} from "../ui-core.js?v=20260727_1";
-import { refreshEvalPanel } from "./evaluation.js?v=20260727_1";
-import { refreshRouterPanel } from "./router.js?v=20260727_1";
+} from "../ui-core.js?v=20260818_2";
+import { refreshEvalPanel } from "./evaluation.js?v=20260818_2";
+import { refreshRouterPanel } from "./router.js?v=20260818_2";
 
-const UI_BUILD = "phase-a-ops-v6";
+const UI_BUILD = "phase-a-ops-v5";
 const MAX_CONVERSION_ROWS = 30;
 
 let MODEL_CACHE = null;
@@ -70,7 +70,7 @@ const BACKEND_CAPABILITIES = {
   },
   llamacpp: {
     supportsSlotTest: true,
-    supportsNoThinking: false,
+    supportsNoThinking: true,
   },
 };
 
@@ -343,11 +343,10 @@ function applySlotOperationGating(slotMode, models, engines) {
 
   const disableMutations = !slotEnabled;
   const disableReason = "Slot disabled by ENABLE_* setting.";
-  const missingModelReason = "Choose and switch a model before starting this slot.";
-  applyOptionalDisable(`${ui.prefix}Start`, disableMutations || !activeModelName, disableMutations ? disableReason : missingModelReason);
+  applyOptionalDisable(`${ui.prefix}Start`, disableMutations, disableReason);
   applyOptionalDisable(`${ui.prefix}Stop`, disableMutations, disableReason);
-  applyOptionalDisable(`${ui.prefix}Restart`, disableMutations || !activeModelName, disableMutations ? disableReason : missingModelReason);
-  applyOptionalDisable(`${ui.prefix}Solo`, disableMutations || !activeModelName, disableMutations ? disableReason : missingModelReason);
+  applyOptionalDisable(`${ui.prefix}Restart`, disableMutations, disableReason);
+  applyOptionalDisable(`${ui.prefix}Solo`, disableMutations, disableReason);
   applyOptionalDisable(`${ui.prefix}Logs`, disableMutations, disableReason);
 
   const backendSelect = $(ui.backendSelectId);
@@ -705,6 +704,65 @@ function renderTgwWebUiControls(tgw) {
   openBtn.disabled = !tgw.launch_url;
 }
 
+function setHealthBubble(id, label, state) {
+  const element = $(id);
+  if (!element) return;
+  const active = Boolean(state?.active || state?.active_state === "active");
+  const healthy = active && state?.listening !== false;
+  element.textContent = `${label} ${healthy ? "ON" : active ? "STARTING" : "OFF"}`;
+  element.className = `pill ${healthy ? "ok" : "warn"}`;
+}
+
+function renderCompanionControls(kind, state) {
+  const prefix = kind === "sillytavern" ? "silly" : "openClaw";
+  const stateEl = $(`${prefix}State`);
+  const metaEl = $(`${prefix}Meta`);
+  if (!stateEl || !metaEl) return;
+  const installed = Boolean(state?.install_dir_exists ?? state?.installed ?? true);
+  const active = Boolean(state?.active || state?.active_state === "active");
+  const healthy = active && state?.listening !== false;
+  stateEl.textContent = !installed ? "NOT INSTALLED" : healthy ? "ON" : active ? "STARTING" : "STOPPED";
+  stateEl.className = `pill ${healthy ? "ok" : installed ? "warn" : "bad"}`;
+  metaEl.textContent = state
+    ? `${state.unit || "unit unknown"} | ${state.launch_url || "no launch URL"}`
+    : "Status unavailable.";
+  for (const action of ["Start", "Stop", "Restart", "Logs"]) {
+    const button = $(`${prefix}${action}`);
+    if (button) button.disabled = !installed;
+  }
+  const open = $(`${prefix}Open`);
+  if (open) open.disabled = !healthy || !state?.launch_url;
+}
+
+function applyRuntimeControls(mode, models) {
+  const prefix = SLOT_UI[mode]?.prefix;
+  if (!prefix) return;
+  const settings = models?.slot_runtime_settings?.[mode] || {};
+  const context = $(`${prefix}ContextValue`);
+  const parallel = $(`${prefix}Parallel`);
+  const fit = $(`${prefix}Fit`);
+  const gpu = $(`${prefix}Gpu`);
+  if (context) context.value = String(settings.max_seq_len || 8192);
+  if (parallel) parallel.value = String(settings.llama_cpp_parallel || 1);
+  if (fit) fit.value = String(settings.llama_cpp_fit || "off");
+  if (gpu && models?.gpu_assignments?.[mode] != null) gpu.value = String(models.gpu_assignments[mode]);
+  if (mode === "chat") {
+    const preset = $("chatContextPreset");
+    const known = ["8192", "32768", "65536"];
+    if (preset) preset.value = known.includes(String(context?.value || "")) ? String(context.value) : "custom";
+  }
+}
+
+function switchRuntimePayload(mode) {
+  const prefix = SLOT_UI[mode]?.prefix;
+  if (!prefix) return {};
+  const max_seq_len = Number($(`${prefix}ContextValue`)?.value || 0);
+  const llama_cpp_parallel = Number($(`${prefix}Parallel`)?.value || 1);
+  const llama_cpp_fit = String($(`${prefix}Fit`)?.value || "off");
+  const gpu_device = Number($(`${prefix}Gpu`)?.value || 0);
+  return { max_seq_len, llama_cpp_parallel, llama_cpp_fit, gpu_device };
+}
+
 async function refreshModels() {
   const m = await api("/models");
   MODEL_CACHE = m;
@@ -725,6 +783,7 @@ async function refreshModels() {
   setSelectOptions($("chatModel"), m.chat || [], activeChat);
   setSelectOptions($("intentModel"), m.intent || [], activeIntent);
   setSelectOptions($("smallModel"), m.small || [], activeSmall);
+  for (const mode of Object.keys(SLOT_UI)) applyRuntimeControls(mode, m);
   syncAllBackendSelectors(MODEL_CACHE, ENGINE_STATUS_CACHE);
 }
 
@@ -739,6 +798,11 @@ export async function refreshAll() {
 
     const h = await api("/health");
     setStatus(`OK - ${h.time}`, "ok");
+    const apiBubble = $("apiHealthBubble");
+    if (apiBubble) {
+      apiBubble.textContent = "API ON";
+      apiBubble.className = "pill ok";
+    }
 
     await refreshModels();
 
@@ -749,6 +813,11 @@ export async function refreshAll() {
     $("intentMeta").textContent = fmtEngineMeta(s.intent);
     $("smallMeta").textContent = fmtEngineMeta(s.small);
     renderTgwWebUiControls(s.tgw_webui);
+    renderCompanionControls("sillytavern", s.sillytavern);
+    renderCompanionControls("openclaw", s.openclaw);
+    setHealthBubble("tgwHealthBubble", "TGW", s.tgw_webui);
+    setHealthBubble("sillyHealthBubble", "SillyTavern", s.sillytavern);
+    setHealthBubble("openClawHealthBubble", "OpenClaw", s.openclaw);
 
     const chatLbl = engineLabel(s.chat.listening, s.chat.systemd?.ActiveState);
     const intentLbl = engineLabel(s.intent.listening, s.intent.systemd?.ActiveState);
@@ -817,6 +886,30 @@ async function tgwWebUiLogs() {
   }
 }
 
+async function companionAction(kind, action) {
+  try {
+    setOut({ running: true, companion: kind, action });
+    setOut(await api(`/engines/${kind}/${action}`, { method: "POST" }));
+  } catch (e) {
+    setOut({ error: e.message, companion: kind, action });
+  } finally {
+    await refreshAll();
+  }
+}
+
+async function companionLogs(kind) {
+  try {
+    setOut(await api(`/engines/${kind}/logs?lines=160`));
+  } catch (e) {
+    setOut({ error: e.message, companion: kind, action: "logs" });
+  }
+}
+
+function openCompanion(kind) {
+  const state = ENGINE_STATUS_CACHE?.[kind];
+  if (state?.launch_url) window.open(state.launch_url, "_blank", "noopener,noreferrer");
+}
+
 
 function openTgwWebUi() {
   const tgw = ENGINE_STATUS_CACHE?.tgw_webui;
@@ -880,7 +973,7 @@ async function doSwitch(mode, selection, backendSelection = "") {
   if (!selection) throw new Error(`No selection for ${mode}`);
   const bounce = true;
   const backend = normalizeBackendName(backendSelection || "");
-  const payload = { mode, model_dir: selection, bounce };
+  const payload = { mode, model_dir: selection, bounce, ...switchRuntimePayload(mode) };
   if (KNOWN_BACKENDS.includes(backend)) {
     payload.backend = backend;
   }
@@ -934,6 +1027,18 @@ export function wireOperationsDomain() {
   $("tgwWebuiRestart")?.addEventListener("click", () => tgwWebUiAction("restart"));
   $("tgwWebuiLogs")?.addEventListener("click", tgwWebUiLogs);
   $("tgwWebuiOpen")?.addEventListener("click", openTgwWebUi);
+  for (const [kind, prefix] of [["sillytavern", "silly"], ["openclaw", "openClaw"]]) {
+    $(`${prefix}Start`)?.addEventListener("click", () => companionAction(kind, "start"));
+    $(`${prefix}Stop`)?.addEventListener("click", () => companionAction(kind, "stop"));
+    $(`${prefix}Restart`)?.addEventListener("click", () => companionAction(kind, "restart"));
+    $(`${prefix}Logs`)?.addEventListener("click", () => companionLogs(kind));
+    $(`${prefix}Open`)?.addEventListener("click", () => openCompanion(kind));
+  }
+  $("chatContextPreset")?.addEventListener("change", (event) => {
+    if (event.target.value !== "custom" && $("chatContextValue")) {
+      $("chatContextValue").value = event.target.value;
+    }
+  });
 
   $("intentStart")?.addEventListener("click", () => engineAction("intent", "start"));
   $("intentStop")?.addEventListener("click", () => engineAction("intent", "stop"));

@@ -1,6 +1,6 @@
-import { $ } from "../ui-core.js?v=20260727_1";
+import { $ } from "../ui-core.js?v=20260818_2";
 
-const NAV_SECTIONS = ["operations", "router", "evaluation", "providers-budget", "jobs"];
+const NAV_SECTIONS = ["operations", "resources", "router", "evaluation", "providers-budget", "jobs"];
 const SURFACES = ["all", "read", "mutate"];
 
 function currentParams() {
@@ -24,6 +24,7 @@ function setActiveNav(section) {
     if (btn) btn.classList.toggle("active", active);
     if (panel) panel.style.display = active ? "" : "none";
   }
+  window.dispatchEvent(new CustomEvent("llm-manager:navigation", { detail: { section } }));
 }
 
 function setSurfaceFilter(surface) {

@@ -192,6 +192,47 @@
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
     }
 
+    .gpu-chart-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+      gap: 12px;
+    }
+
+    .gpu-chart-panel {
+      padding: 12px;
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      border-radius: 12px;
+      background: rgba(2, 6, 23, 0.35);
+    }
+
+    .gpu-chart-header {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 8px;
+    }
+
+    .gpu-chart {
+      display: block;
+      width: 100%;
+      height: 150px;
+    }
+
+    .gpu-chart-grid-line {
+      stroke: rgba(148, 163, 184, 0.18);
+      stroke-width: 1;
+    }
+
+    .gpu-chart-series {
+      fill: none;
+      stroke-width: 3;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .gpu-chart-memory { stroke: #38bdf8; }
+    .gpu-chart-activity { stroke: #f59e0b; }
+
     .nav-row {
       display: flex;
       gap: 8px;
@@ -310,6 +351,7 @@
     <div class="muted">WebUI talks to <span class="mono">/llm-manager-api</span> via Apache reverse proxy.</div>
     <div class="nav-row">
       <button class="nav-btn" data-nav-btn="operations">Operations</button>
+      <button class="nav-btn" data-nav-btn="resources">Resources</button>
       <button class="nav-btn" data-nav-btn="router">Router</button>
       <button class="nav-btn" data-nav-btn="evaluation">Evaluation</button>
       <button class="nav-btn" data-nav-btn="providers-budget">Providers/Budget</button>
@@ -330,6 +372,12 @@
       <div id="statusBox" class="status">Loading…</div>
       <div id="budgetBanner" class="status warn" style="display:none;margin-top:8px"></div>
       <div id="vramInfo" class="muted" style="font-size:0.85em;margin-top:4px;font-family:monospace"></div>
+      <div class="row" style="margin-top:8px">
+        <span id="apiHealthBubble" class="pill warn">API …</span>
+        <span id="tgwHealthBubble" class="pill warn">TGW …</span>
+        <span id="sillyHealthBubble" class="pill warn">SillyTavern …</span>
+        <span id="openClawHealthBubble" class="pill warn">OpenClaw …</span>
+      </div>
       <div class="row" style="margin-top:10px">
         <button id="btnRefresh">Refresh</button>
         <label class="muted"><input type="checkbox" id="autoRefresh" /> Auto-refresh (5s)</label>
@@ -363,6 +411,23 @@
             <select id="chatBackendSelect" title="Backend to use for selected model"></select>
             <button class="btn ok" id="chatSwitch">Switch</button>
           </div>
+          <div class="row" style="margin-top:10px">
+            <select id="chatContextPreset" title="Context preset" style="min-width:130px;width:auto">
+              <option value="8192">8K context</option><option value="32768">32K context</option>
+              <option value="65536">64K context</option><option value="custom">Custom</option>
+            </select>
+            <input id="chatContextValue" type="number" min="512" max="2097152" value="8192" title="Maximum context length" style="width:130px" />
+            <select id="chatParallel" title="llama.cpp parallel slots" style="min-width:100px;width:auto">
+              <option value="1">parallel 1</option><option value="2">parallel 2</option>
+              <option value="4">parallel 4</option><option value="8">parallel 8</option>
+            </select>
+            <select id="chatFit" title="llama.cpp automatic fit" style="min-width:90px;width:auto">
+              <option value="off">fit off</option><option value="on">fit on</option>
+            </select>
+            <select id="chatGpu" title="Physical GPU" style="min-width:90px;width:auto">
+              <option value="0">GPU 0</option><option value="1">GPU 1</option>
+            </select>
+          </div>
 
           <div class="row" style="margin-top:10px">
             <button class="btn ok" id="chatStart">Start</button>
@@ -393,6 +458,12 @@
             <select id="intentModel"></select>
             <select id="intentBackendSelect" title="Backend to use for selected model"></select>
             <button class="btn ok" id="intentSwitch">Switch</button>
+          </div>
+          <div class="row" style="margin-top:10px">
+            <input id="intentContextValue" type="number" min="512" max="2097152" value="8192" title="Maximum context length" style="width:130px" />
+            <select id="intentParallel" title="llama.cpp parallel slots" style="min-width:100px;width:auto"><option value="1">parallel 1</option><option value="2">parallel 2</option><option value="4">parallel 4</option><option value="8">parallel 8</option></select>
+            <select id="intentFit" title="llama.cpp automatic fit" style="min-width:90px;width:auto"><option value="off">fit off</option><option value="on">fit on</option></select>
+            <select id="intentGpu" title="Physical GPU" style="min-width:90px;width:auto"><option value="0">GPU 0</option><option value="1">GPU 1</option></select>
           </div>
 
           <div class="row" style="margin-top:10px">
@@ -425,6 +496,12 @@
             <select id="smallBackendSelect" title="Backend to use for selected model"></select>
             <button class="btn ok" id="smallSwitch">Switch</button>
           </div>
+          <div class="row" style="margin-top:10px">
+            <input id="smallContextValue" type="number" min="512" max="2097152" value="8192" title="Maximum context length" style="width:130px" />
+            <select id="smallParallel" title="llama.cpp parallel slots" style="min-width:100px;width:auto"><option value="1">parallel 1</option><option value="2">parallel 2</option><option value="4">parallel 4</option><option value="8">parallel 8</option></select>
+            <select id="smallFit" title="llama.cpp automatic fit" style="min-width:90px;width:auto"><option value="off">fit off</option><option value="on">fit on</option></select>
+            <select id="smallGpu" title="Physical GPU" style="min-width:90px;width:auto"><option value="0">GPU 0</option><option value="1">GPU 1</option></select>
+          </div>
 
           <div class="row" style="margin-top:10px">
             <button class="btn ok" id="smallStart">Start</button>
@@ -456,6 +533,18 @@
           One-off model testing UI, independent from chat/intent/small slot lifecycle.
         </div>
       </div>
+      <div class="grid2" style="margin-top:12px">
+        <div class="card" id="engineSillyTavern">
+          <h2>SillyTavern</h2>
+          <div class="row"><span id="sillyState" class="pill warn">UNKNOWN</span><span id="sillyMeta" class="muted mono">Status unavailable.</span></div>
+          <div class="row" style="margin-top:10px"><button id="sillyStart" class="btn ok">Start</button><button id="sillyStop" class="btn warn">Stop</button><button id="sillyRestart">Restart</button><button id="sillyLogs">Tail logs</button><button id="sillyOpen">Open</button></div>
+        </div>
+        <div class="card" id="engineOpenClaw">
+          <h2>OpenClaw</h2>
+          <div class="row"><span id="openClawState" class="pill warn">UNKNOWN</span><span id="openClawMeta" class="muted mono">Status unavailable.</span></div>
+          <div class="row" style="margin-top:10px"><button id="openClawStart" class="btn ok">Start</button><button id="openClawStop" class="btn warn">Stop</button><button id="openClawRestart">Restart</button><button id="openClawLogs">Tail logs</button><button id="openClawOpen">Open</button></div>
+        </div>
+      </div>
     </div>
 
     <div class="grid2" data-surface="read">
@@ -478,19 +567,40 @@
     </div>
     </section>
 
+    <section data-nav-section="resources" style="display:none">
+      <div class="card" data-surface="read">
+        <h2>Resource Manager</h2>
+        <div class="row">
+          <span id="resourceStatusPill" class="pill warn">lifecycle: …</span>
+          <span id="resourceQueuePill" class="pill">queued: …</span>
+          <span id="resourceAllocationsPill" class="pill">allocations: …</span>
+          <span id="resourceTelemetryPill" class="pill">telemetry: …</span>
+        </div>
+        <div id="resourceHostMemory" class="muted mono" style="margin-top:10px">RAM telemetry unavailable.</div>
+        <div class="row" style="margin-top:10px"><button id="resourceRefreshBtn">Refresh</button><button id="resourceDiscoverBtn">Discover runtimes</button><button id="resourceTickBtn">Run scheduler tick</button></div>
+      </div>
+      <div class="card" data-surface="read">
+        <h2>GPU History</h2>
+        <div class="row"><span class="pill" style="border-color:#38bdf8">VRAM used</span><span class="pill" style="border-color:#f59e0b">GPU activity</span><span id="resourceGpuChartStatus" class="muted">Paused · updates only while Resources is visible</span></div>
+        <div id="resourceGpuCharts" class="gpu-chart-grid" style="margin-top:12px"></div>
+      </div>
+      <div class="card" data-surface="read"><h2>Devices and resident runtimes</h2><div id="resourceDeviceGrid" class="grid2"></div></div>
+      <div class="card" data-surface="read">
+        <h2>Resource requests</h2>
+        <div class="table-wrap"><table><thead><tr><th>Request</th><th>Workload</th><th>Priority</th><th>State</th><th>Devices</th><th>Reason</th></tr></thead><tbody id="resourceRequestsBody"></tbody></table></div>
+      </div>
+      <div class="card" data-surface="read">
+        <h2>Managed runtimes</h2>
+        <div class="table-wrap"><table><thead><tr><th>Runtime</th><th>Devices</th><th>Observed</th><th>Desired</th><th>In flight</th><th>Model</th></tr></thead><tbody id="resourceRuntimesBody"></tbody></table></div>
+      </div>
+    </section>
+
     <section data-nav-section="evaluation" style="display:none">
     <div class="card" data-surface="mutate">
       <h2>Evaluation Ops</h2>
       <div class="row" style="margin-bottom:10px">
         <button id="btnEvalRefresh">Refresh Eval</button>
         <span class="muted">Shows queue pressure, worker caps, and latest reports.</span>
-      </div>
-      <div class="row" style="margin-bottom:10px">
-        <span id="evalScheduleCtx" class="pill">schedule: ...</span>
-        <span id="evalDefaultFreeCtx" class="pill">default free: ...</span>
-        <button id="btnEvalRunDaily">Run Daily Health</button>
-        <button id="btnEvalRunWeekly">Run Weekly Discovery</button>
-        <button id="btnEvalRunBenchmark">Run Biweekly Benchmark</button>
       </div>
       <div class="row" style="margin-bottom:10px">
         <input id="evalSuiteName" placeholder="suite name" style="max-width:220px" />
@@ -1043,7 +1153,7 @@
     </section>
   </main>
 
-  <script type="module" src="app.js?v=20260727_1"></script>
+  <script type="module" src="app.js?v=20260818_2"></script>
 </body>
 
 </html>
