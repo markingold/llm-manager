@@ -26,7 +26,7 @@ This file is a dated handoff. The active backlog is [CHECKLIST.md](CHECKLIST.md)
 
 ## Validation evidence
 
-- Python suite: 148 passed; aggregate coverage 48.09% (30% gate)
+- Python suite: 150 passed; aggregate coverage 48.21% (30% gate)
 - Ruff: clean
 - Node stored-XSS regression: pass
 - Source deployment doctor with empty engines root: pass; optional backends correctly absent

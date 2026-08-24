@@ -54,8 +54,8 @@ dashboard surfaces, packaging, tests, and canonical documentation.
 
 ## Validation
 
-- `PYTHONPATH=. venv/bin/pytest -q`: 148 passed
-- aggregate branch-aware coverage: 48.09%; configured gate: 30%
+- `PYTHONPATH=. venv/bin/pytest -q`: 150 passed
+- aggregate branch-aware coverage: 48.21%; configured gate: 30%
 - `venv/bin/ruff check llm_manager tests`: pass
 - `node --test tests/js/ui-core.test.mjs`: pass
 - source deployment doctor against an empty engines root: pass, no optional backend
