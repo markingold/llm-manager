@@ -11,47 +11,15 @@ import sys
 from pathlib import Path
 from typing import Any
 
+try:
+    from .component_registry import backend_specs_from_component_registry
+except ImportError:  # Support direct execution from the package directory.
+    from component_registry import backend_specs_from_component_registry
+
 SOURCE_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ENGINES_ROOT = Path("/srv/2bananas/engines")
 
-BACKEND_SPECS: dict[str, dict[str, Any]] = {
-    "tgw": {
-        "label": "TextGen / text-generation-webui",
-        "model_kinds": ("exl3", "gguf", "transformers"),
-        "tasks": ("chat", "completions"),
-        "readiness_path": "/v1/models",
-        "readiness_shape": "openai_list",
-        "served_model_id": "model_directory",
-        "launcher": "launch_tgw.py",
-    },
-    "tabbyapi": {
-        "label": "TabbyAPI",
-        "model_kinds": ("exl2", "exl3"),
-        "tasks": ("chat", "completions"),
-        "readiness_path": "/v1/model",
-        "readiness_shape": "current_model",
-        "served_model_id": "model_directory",
-        "launcher": "launch_tabbyapi.py",
-    },
-    "vllm": {
-        "label": "vLLM",
-        "model_kinds": ("transformers", "awq", "gptq", "lora"),
-        "tasks": ("chat", "completions", "embeddings", "classification", "reranking"),
-        "readiness_path": "/v1/models",
-        "readiness_shape": "openai_list",
-        "served_model_id": "model_directory_or_adapter",
-        "launcher": "launch_vllm.py",
-    },
-    "llamacpp": {
-        "label": "llama.cpp server",
-        "model_kinds": ("gguf",),
-        "tasks": ("chat", "completions"),
-        "readiness_path": "/v1/models",
-        "readiness_shape": "openai_list",
-        "served_model_id": "model_directory",
-        "launcher": "launch_llamacpp.py",
-    },
-}
+BACKEND_SPECS: dict[str, dict[str, Any]] = backend_specs_from_component_registry()
 
 SUPPORTED_BACKENDS = frozenset(BACKEND_SPECS)
 
@@ -122,12 +90,13 @@ def _run_version(command: list[str], timeout: int = 10) -> tuple[bool, str | Non
 def vllm_python_candidates(env: dict[str, str] | None = None) -> list[str]:
     source = env if isinstance(env, dict) else os.environ
     configured = str(source.get("VLLM_PYTHON_BIN") or "").strip()
+    engines_root = Path(str(source.get("LLM_MANAGER_ENGINES_ROOT") or DEFAULT_ENGINES_ROOT)).expanduser()
     rows = [configured] if configured else []
     rows.extend((
-        "/srv/2bananas/engines/vllm-env/bin/python3",
-        "/srv/2bananas/engines/vllm-env/bin/python",
-        "/srv/2bananas/engines/llm-env/bin/python3",
-        "/srv/2bananas/engines/llm-env/bin/python",
+        str(engines_root / "vllm-env/bin/python3"),
+        str(engines_root / "vllm-env/bin/python"),
+        str(engines_root / "llm-env/bin/python3"),
+        str(engines_root / "llm-env/bin/python"),
     ))
     return list(dict.fromkeys(row for row in rows if row))
 
@@ -152,9 +121,11 @@ def resolve_vllm_python(env: dict[str, str] | None = None, probe: bool = True) -
 def resolve_llamacpp_server(env: dict[str, str] | None = None) -> str | None:
     source = env if isinstance(env, dict) else os.environ
     configured = str(source.get("LLAMA_CPP_SERVER_BIN") or "").strip()
+    engines_root = Path(str(source.get("LLM_MANAGER_ENGINES_ROOT") or DEFAULT_ENGINES_ROOT)).expanduser()
     candidates = [configured] if configured else []
     candidates.extend((
-        "/srv/2bananas/engines/text-generation-webui/venv/lib/python3.10/site-packages/llama_cpp_binaries/bin/llama-server",
+        str(engines_root / "llama.cpp-src/build/bin/llama-server"),
+        str(engines_root / "text-generation-webui/venv/lib/python3.10/site-packages/llama_cpp_binaries/bin/llama-server"),
         "/usr/local/bin/llama-server",
         "/usr/bin/llama-server",
         shutil.which("llama-server") or "",
@@ -174,7 +145,8 @@ def _git_revision(path: Path) -> str | None:
 
 
 def _probe_tgw(env: dict[str, str]) -> dict[str, Any]:
-    root = Path(str(env.get("WEBUI_ROOT") or DEFAULT_ENGINES_ROOT / "text-generation-webui")).expanduser().resolve()
+    engines_root = Path(str(env.get("LLM_MANAGER_ENGINES_ROOT") or DEFAULT_ENGINES_ROOT)).expanduser()
+    root = Path(str(env.get("WEBUI_ROOT") or engines_root / "text-generation-webui")).expanduser().resolve()
     server = root / "server.py"
     python_candidates = [str(env.get("TGW_PYTHON_BIN") or "").strip(), str(root / "venv/bin/python"), sys.executable]
     python = next((row for row in python_candidates if row and Path(row).is_file() and os.access(row, os.X_OK)), None)
@@ -192,7 +164,8 @@ def _probe_tabbyapi(env: dict[str, str]) -> dict[str, Any]:
     pins = load_backend_pins(env)
     pin = pins.get("tabbyapi", {}) if isinstance(pins.get("tabbyapi"), dict) else {}
     expected = str(env.get("TABBYAPI_REVISION") or pin.get("revision") or "").strip() or None
-    root = Path(str(env.get("TABBYAPI_ROOT") or DEFAULT_ENGINES_ROOT / "tabbyapi-src")).expanduser().resolve()
+    engines_root = Path(str(env.get("LLM_MANAGER_ENGINES_ROOT") or DEFAULT_ENGINES_ROOT)).expanduser()
+    root = Path(str(env.get("TABBYAPI_ROOT") or engines_root / "tabbyapi-src")).expanduser().resolve()
     actual = _git_revision(root)
     raw_cmd = str(env.get("TABBYAPI_CMD") or "").strip()
     command = shlex.split(raw_cmd) if raw_cmd else []

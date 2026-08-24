@@ -55,6 +55,8 @@ try:
         start_companion_version_checks,
         stop_companion_version_checks,
     )
+    from .component_jobs import ManagedJobError, ManagedJobRunner
+    from .component_registry import ComponentRegistry
     from .config_migrations import (
         CONFIG_SCHEMA_VERSION,
         MODEL_CAPABILITIES,
@@ -108,6 +110,8 @@ except ImportError:  # Support direct execution via `python llm_manager/server.p
         start_companion_version_checks,
         stop_companion_version_checks,
     )
+    from component_jobs import ManagedJobError, ManagedJobRunner
+    from component_registry import ComponentRegistry
     from config_migrations import (
         CONFIG_SCHEMA_VERSION,
         MODEL_CAPABILITIES,
@@ -174,6 +178,9 @@ PROVIDER_STATE_PATH = STATE_DIR / "provider_runtime_state.json"
 RUNTIME_DB_PATH = STATE_DIR / "runtime.db"
 RESOURCE_REGISTRY_PATH = Path(
     os.getenv("LLM_MANAGER_RESOURCE_REGISTRY", str(CONFIG_DIR / "resource_registry.json"))
+).resolve()
+COMPONENT_REGISTRY_PATH = Path(
+    os.getenv("LLM_MANAGER_COMPONENT_REGISTRY", str(CONFIG_DIR / "component_registry.json"))
 ).resolve()
 SCRIPTS_DIR = ROOT / "app" / "src" / "llm_manager"
 LOGS_DIR = Path(os.getenv("LLM_MANAGER_LOG_DIR", str(ROOT / "run" / "logs"))).resolve()
@@ -428,6 +435,10 @@ RUNTIME_STORE_LOCK = threading.Lock()
 RUNTIME_STORE_CACHE: tuple[Path, Path, SQLiteRuntimeStore] | None = None
 RESOURCE_BROKER_LOCK = threading.Lock()
 RESOURCE_BROKER_CACHE: tuple[Path, Path, ResourceBroker] | None = None
+COMPONENT_REGISTRY_LOCK = threading.Lock()
+COMPONENT_REGISTRY_CACHE: tuple[Path, Path, ComponentRegistry] | None = None
+COMPONENT_JOB_RUNNER_LOCK = threading.Lock()
+COMPONENT_JOB_RUNNER_CACHE: tuple[Path, Path, Path, ManagedJobRunner] | None = None
 SLOT_STATE_LOCK = threading.RLock()
 MODEL_LIFECYCLE_LOCK = threading.RLock()
 EVAL_WORKER_STARTED = False
@@ -511,6 +522,75 @@ def _resource_broker() -> ResourceBroker:
             RESOURCE_BROKER_CACHE = (database_path, registry_path, broker)
         return RESOURCE_BROKER_CACHE[2]
 
+
+def _component_registry() -> ComponentRegistry:
+    global COMPONENT_REGISTRY_CACHE
+    registry_path = Path(COMPONENT_REGISTRY_PATH)
+    engines_root = Path(ENGINES_ROOT)
+    cached = COMPONENT_REGISTRY_CACHE
+    if cached is not None and cached[0] == registry_path and cached[1] == engines_root:
+        return cached[2]
+    with COMPONENT_REGISTRY_LOCK:
+        cached = COMPONENT_REGISTRY_CACHE
+        if cached is None or cached[0] != registry_path or cached[1] != engines_root:
+            registry = ComponentRegistry(
+                registry_path,
+                engines_root=engines_root,
+                env=read_env() if "read_env" in globals() else dict(os.environ),
+            )
+            COMPONENT_REGISTRY_CACHE = (registry_path, engines_root, registry)
+        return COMPONENT_REGISTRY_CACHE[2]
+
+
+def _component_snapshot(*, wait_if_empty: bool = False) -> dict:
+    registry = _component_registry()
+    snapshot = registry.snapshot()
+    if wait_if_empty and not any(
+        row.get("state") != "checking" for row in snapshot.get("components", {}).values()
+    ):
+        snapshot = registry.wait_for_refresh(timeout=20.0)
+    return snapshot
+
+
+def _require_component_available(component_id: str) -> dict:
+    snapshot = _component_snapshot(wait_if_empty=True)
+    row = snapshot.get("components", {}).get(component_id)
+    if not isinstance(row, dict):
+        raise HTTPException(404, f"unknown managed component: {component_id}")
+    if not row.get("available"):
+        raise HTTPException(
+            409,
+            {
+                "code": "COMPONENT_UNAVAILABLE",
+                "component_id": component_id,
+                "state": row.get("state"),
+                "message": row.get("detail") or f"{component_id} is not available",
+            },
+        )
+    return row
+
+
+def _component_job_runner() -> ManagedJobRunner:
+    global COMPONENT_JOB_RUNNER_CACHE
+    database_path = Path(RUNTIME_DB_PATH)
+    models_path = Path(MODELS_DIR).resolve()
+    logs_path = Path(LOGS_DIR).resolve()
+    cached = COMPONENT_JOB_RUNNER_CACHE
+    key = (database_path, models_path, logs_path)
+    if cached is not None and cached[:3] == key:
+        return cached[3]
+    with COMPONENT_JOB_RUNNER_LOCK:
+        cached = COMPONENT_JOB_RUNNER_CACHE
+        if cached is None or cached[:3] != key:
+            runner = ManagedJobRunner(
+                database_path,
+                _component_registry(),
+                models_dir=models_path,
+                logs_dir=logs_path,
+            )
+            COMPONENT_JOB_RUNNER_CACHE = (*key, runner)
+        return COMPONENT_JOB_RUNNER_CACHE[3]
+
 @asynccontextmanager
 async def _app_lifespan(_app: FastAPI):
     _startup_runtime_reconciliation()
@@ -523,6 +603,8 @@ async def _app_lifespan(_app: FastAPI):
         resource_broker.discover_runtimes()
         if resource_broker.is_enabled():
             resource_broker.start()
+    _component_registry().refresh_async()
+    recovered_component_jobs = _component_job_runner().recovered_jobs
     start_companion_version_checks()
     log.info(
         "LLM Manager API started",
@@ -530,6 +612,7 @@ async def _app_lifespan(_app: FastAPI):
             "event": "component.started",
             "effective_log_level": os.getenv("LOG_LEVEL", "INFO").lower(),
             "log_format": "json",
+            "recovered_component_jobs": recovered_component_jobs,
         },
     )
     try:
@@ -760,7 +843,7 @@ def _tgw_webui_state(
     listening = _is_listening(config["port"]) if active else False
     return {
         "unit": unit,
-        "service_configured": bool(unit),
+        "service_configured": str(state.get("LoadState") or "") == "loaded",
         "enabled": config["enabled"],
         "active": active,
         "active_state": active_state,
@@ -775,6 +858,7 @@ def _tgw_webui_state(
 
 
 def _tgw_webui_action(action: str):
+    _require_component_available("textgen")
     unit = os.getenv("SYSTEMD_TGW_WEBUI", "llm-tgw-webui.service")
     if not unit:
         raise HTTPException(400, "SYSTEMD unit not configured for TGW WebUI (SYSTEMD_TGW_WEBUI)")
@@ -808,7 +892,7 @@ def _sillytavern_state(env: dict | None = None, request: Request | None = None) 
     launch_url = _tgw_webui_launch_url(config, request=request)
     return {
         "unit": unit,
-        "service_configured": bool(unit),
+        "service_configured": str(state.get("LoadState") or "") == "loaded",
         "active": active,
         "active_state": active_state,
         "systemd": state,
@@ -820,6 +904,7 @@ def _sillytavern_state(env: dict | None = None, request: Request | None = None) 
 
 
 def _sillytavern_action(action: str) -> str:
+    _require_component_available("sillytavern")
     unit = os.getenv("SYSTEMD_SILLYTAVERN", "llm-sillytavern.service")
     if not unit:
         raise HTTPException(400, "SYSTEMD unit not configured for SillyTavern (SYSTEMD_SILLYTAVERN)")
@@ -855,7 +940,7 @@ def _openclaw_state(env: dict | None = None, request: Request | None = None) -> 
     active = active_state == "active"
     return {
         "unit": unit,
-        "service_configured": bool(unit),
+        "service_configured": str(state.get("LoadState") or "") == "loaded",
         "active": active,
         "active_state": active_state,
         "systemd": state,
@@ -866,6 +951,7 @@ def _openclaw_state(env: dict | None = None, request: Request | None = None) -> 
 
 
 def _openclaw_action(action: str) -> str:
+    _require_component_available("openclaw")
     unit = os.getenv("SYSTEMD_OPENCLAW", "llm-openclaw.service")
     if not unit:
         raise HTTPException(400, "SYSTEMD unit not configured for OpenClaw (SYSTEMD_OPENCLAW)")
@@ -897,7 +983,12 @@ def list_local_model_directories():
     ])
 
 
-def _model_names_for_slot(names: list[str], metadata: dict, mode: str) -> list[str]:
+def _model_names_for_slot(
+    names: list[str],
+    metadata: dict,
+    mode: str,
+    available_backends: set[str] | None = None,
+) -> list[str]:
     required_capability = "embeddings" if mode == "embed" else "chat"
     candidates = []
     for name in names:
@@ -911,7 +1002,8 @@ def _model_names_for_slot(names: list[str], metadata: dict, mode: str) -> list[s
             continue
 
         model_kind = str(inspected.get("kind", "unknown") or "unknown")
-        compatible_backends = ("vllm",) if mode == "embed" else tuple(SUPPORTED_BACKENDS)
+        installed = set(SUPPORTED_BACKENDS) if available_backends is None else set(available_backends)
+        compatible_backends = (("vllm",) if "vllm" in installed else ()) if mode == "embed" else tuple(installed)
         if any(
             _backend_supports_model_kind(backend, model_kind)
             and backend_supports_task(backend, required_capability)
@@ -10374,6 +10466,17 @@ class SillyTavernConfigReq(BaseModel):
     bind_host: str | None = None
     public_url: str | None = None
 
+
+class ComponentInstallReq(BaseModel):
+    acknowledge_unattended_install: bool = False
+
+
+class ModelDownloadReq(BaseModel):
+    repo_id: str
+    revision: str
+    local_name: str
+    include_patterns: list[str] = Field(default_factory=list, max_length=64)
+
 class JobStart(BaseModel):
     model_config = {"protected_namespaces": ()}
     kind: str
@@ -10700,21 +10803,113 @@ def system():
 
 @app.get("/backends")
 def backends():
+    components = _component_snapshot(wait_if_empty=True)
     rows = probe_backends(env=read_env())
     return {
         "backends": {name: public_backend_probe(row) for name, row in rows.items()},
+        "available": components.get("available", {}).get("backends", []),
+        "component_refreshing": bool(components.get("refreshing")),
         "time": datetime.utcnow().isoformat() + "Z",
     }
 
 
+@app.get("/components")
+def components():
+    return _component_snapshot(wait_if_empty=True)
+
+
+@app.get("/components/{component_id}")
+def component(component_id: str):
+    snapshot = _component_snapshot(wait_if_empty=True)
+    row = snapshot.get("components", {}).get(str(component_id or "").strip().lower())
+    if not isinstance(row, dict):
+        raise HTTPException(404, "unknown managed component")
+    return row
+
+
+@app.post("/components/refresh")
+def components_refresh():
+    registry = _component_registry()
+    started = registry.refresh_async()
+    return {"ok": True, "started": started, **registry.snapshot(start_refresh=False)}
+
+
+@app.post("/components/{component_id}/install", status_code=202)
+def component_install(component_id: str, req: ComponentInstallReq):
+    if not req.acknowledge_unattended_install:
+        raise HTTPException(422, "acknowledge_unattended_install must be true")
+    try:
+        job = _component_job_runner().install_component(str(component_id or "").strip().lower())
+    except KeyError:
+        raise HTTPException(404, "unknown managed component") from None
+    except ManagedJobError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"ok": True, "job": job}
+
+
+@app.get("/component-jobs")
+def component_jobs(kind: str | None = None, limit: int = Query(default=100, ge=1, le=500)):
+    normalized = str(kind or "").strip() or None
+    if normalized not in {None, "component_install", "model_download"}:
+        raise HTTPException(422, "kind must be component_install or model_download")
+    return {"jobs": _component_job_runner().list_jobs(job_kind=normalized, limit=limit)}
+
+
+@app.get("/component-jobs/{job_id}")
+def component_job(job_id: str, include_log: bool = False, lines: int = Query(default=200, ge=1, le=1000)):
+    try:
+        return _component_job_runner().get_job(job_id, include_log=include_log, log_lines=lines)
+    except KeyError:
+        raise HTTPException(404, "managed job not found") from None
+
+
+@app.post("/component-jobs/{job_id}/cancel")
+def component_job_cancel(job_id: str):
+    try:
+        return {"ok": True, "job": _component_job_runner().cancel(job_id)}
+    except KeyError:
+        raise HTTPException(404, "managed job not found") from None
+
+
+@app.post("/component-jobs/{job_id}/retry", status_code=202)
+def component_job_retry(job_id: str):
+    try:
+        return {"ok": True, "job": _component_job_runner().retry(job_id)}
+    except KeyError:
+        raise HTTPException(404, "managed job not found") from None
+    except ManagedJobError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.post("/models/downloads", status_code=202)
+def model_download(req: ModelDownloadReq):
+    try:
+        job = _component_job_runner().download_model(
+            repo_id=req.repo_id.strip(),
+            revision=req.revision.strip().lower(),
+            local_name=req.local_name.strip(),
+            include_patterns=req.include_patterns,
+        )
+    except ManagedJobError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"ok": True, "job": job}
+
+
+@app.get("/models/downloads")
+def model_downloads(limit: int = Query(default=100, ge=1, le=500)):
+    return {"jobs": _component_job_runner().list_jobs(job_kind="model_download", limit=limit)}
+
+
 @app.get("/models")
 def models():
+    components_state = _component_snapshot(wait_if_empty=True)
+    available_backends = set(components_state.get("available", {}).get("backends", []))
     all_names = list_local_model_directories()
     meta = inspect_batch(all_names)
-    chat_list = _model_names_for_slot(all_names, meta, "chat")
-    intent_list = _model_names_for_slot(all_names, meta, "intent")
-    small_list = _model_names_for_slot(all_names, meta, "small")
-    embed_list = _model_names_for_slot(all_names, meta, "embed")
+    chat_list = _model_names_for_slot(all_names, meta, "chat", available_backends)
+    intent_list = _model_names_for_slot(all_names, meta, "intent", available_backends)
+    small_list = _model_names_for_slot(all_names, meta, "small", available_backends)
+    embed_list = _model_names_for_slot(all_names, meta, "embed", available_backends)
     active = current_links()
     env = read_env()
     provider_models = read_provider_models()
@@ -10755,6 +10950,8 @@ def models():
         "slots_enabled": slots_enabled,
         "meta": meta,
         "converted_artifacts": _conversion_artifact_rows()[:120],
+        "available_backends": sorted(available_backends),
+        "component_refreshing": bool(components_state.get("refreshing")),
     }
 
 @app.post("/switch")

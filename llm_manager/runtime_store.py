@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-RUNTIME_SCHEMA_VERSION = 5
+RUNTIME_SCHEMA_VERSION = 6
 
 
 def _utc_now() -> str:
@@ -184,6 +184,19 @@ class SQLiteRuntimeStore:
                 "control_id,manager_enabled,version,changed_at,changed_by,reason"
                 ") VALUES (1,0,1,CURRENT_TIMESTAMP,'migration',"
                 "'Resource manager defaults to disabled until explicitly enabled')",
+            ),
+            6: (
+                "CREATE TABLE IF NOT EXISTS component_jobs ("
+                "job_id TEXT PRIMARY KEY, job_kind TEXT NOT NULL, target_id TEXT NOT NULL, "
+                "status TEXT NOT NULL, stage TEXT NOT NULL, progress INTEGER NOT NULL DEFAULT 0, "
+                "payload_json TEXT NOT NULL DEFAULT '{}', result_json TEXT NOT NULL DEFAULT '{}', "
+                "log_path TEXT NOT NULL, pid INTEGER, cancel_requested INTEGER NOT NULL DEFAULT 0, "
+                "error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, "
+                "started_at TEXT, finished_at TEXT)",
+                "CREATE INDEX IF NOT EXISTS component_jobs_status_idx ON component_jobs(status, updated_at)",
+                "CREATE INDEX IF NOT EXISTS component_jobs_target_idx ON component_jobs(job_kind, target_id, created_at)",
+                "CREATE UNIQUE INDEX IF NOT EXISTS component_jobs_one_active_target_idx ON component_jobs(job_kind, target_id) "
+                "WHERE status IN ('queued','running','cancelling')",
             ),
         }
         connection.execute("BEGIN IMMEDIATE")
