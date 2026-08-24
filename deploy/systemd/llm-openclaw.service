@@ -1,0 +1,34 @@
+[Unit]
+Description=LLM Manager optional OpenClaw gateway
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=llm-manager
+Group=llm-manager
+WorkingDirectory=/srv/2bananas/engines/openclaw
+Environment=NODE_ENV=production
+Environment=OPENCLAW_STATE_DIR=/var/lib/llm-manager/openclaw
+Environment=OPENCLAW_CONFIG_PATH=/var/lib/llm-manager/openclaw/openclaw.json
+EnvironmentFile=-/etc/llm-manager/llm-manager.env
+ExecStart=/usr/bin/env node /srv/2bananas/engines/openclaw/openclaw.mjs gateway run --port 18789 --bind loopback
+Restart=on-failure
+RestartPreventExitStatus=78
+RestartSec=5
+TimeoutStartSec=60
+TimeoutStopSec=30
+SuccessExitStatus=0 143
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/llm-manager/openclaw
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

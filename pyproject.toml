@@ -55,6 +55,7 @@ packages = ["llm_manager", "llm_manager.evaluation", "llm_manager.providers", "l
   "config/engine-small.env",
   "config/engine-embed.env",
   "config/backend-pins.json",
+  "config/component_registry.json",
 ]
 "share/llm-manager/web" = ["web/index.html", "web/app.js", "web/lab.meta.json", "web/package.json"]
 "share/llm-manager/web/js" = ["web/js/api.js", "web/js/ui-core.js"]
@@ -66,11 +67,15 @@ packages = ["llm_manager", "llm_manager.evaluation", "llm_manager.providers", "l
   "web/js/domains/router.js",
   "web/js/domains/resources.js",
   "web/js/domains/shell.js",
+  "web/js/domains/setup.js",
 ]
 "share/llm-manager/systemd" = [
   "deploy/systemd/llm-manager-api.service",
   "deploy/systemd/llm-manager-engine@.service",
   "deploy/systemd/llm-dual.service",
+  "deploy/systemd/llm-sillytavern.service",
+  "deploy/systemd/llm-openclaw.service",
+  "deploy/systemd/llm-tgw-webui.service",
 ]
 "share/llm-manager/sudoers" = ["deploy/sudoers/llm-manager"]
 "share/llm-manager/run" = [

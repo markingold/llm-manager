@@ -8,6 +8,7 @@ import tempfile
 from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 
+from .component_registry import ComponentRegistry, load_component_document
 from .config_migrations import CONFIG_SCHEMA_VERSION, migrate_provider_models, migrate_provider_policies
 from .resources.registry import WorkloadRegistry
 from .runtime_store import RUNTIME_SCHEMA_VERSION, SQLiteRuntimeStore
@@ -22,9 +23,13 @@ REQUIRED_ASSETS = (
     "config/engine-small.env",
     "config/engine-embed.env",
     "config/backend-pins.json",
+    "config/component_registry.json",
     "systemd/llm-manager-api.service",
     "systemd/llm-manager-engine@.service",
     "systemd/llm-dual.service",
+    "systemd/llm-sillytavern.service",
+    "systemd/llm-openclaw.service",
+    "systemd/llm-tgw-webui.service",
     "sudoers/llm-manager",
     "run/engine_launcher.py",
     "run/launch_tgw.py",
@@ -37,6 +42,7 @@ REQUIRED_ASSETS = (
     "web/app.js",
     "web/js/api.js",
     "web/js/ui-core.js",
+    "web/js/domains/setup.js",
 )
 
 
@@ -58,7 +64,7 @@ def _asset_path(asset_root: Path, relative: str) -> Path:
     return asset_root / relative
 
 
-def doctor(asset_root: Path) -> dict:
+def doctor(asset_root: Path, engines_root: Path | None = None) -> dict:
     errors: list[str] = []
     checked: list[str] = []
     for relative in REQUIRED_ASSETS:
@@ -90,7 +96,26 @@ def doctor(asset_root: Path) -> dict:
         except Exception as exc:
             errors.append(f"invalid config/resource_registry.json: {exc}")
 
-    for relative in ("systemd/llm-manager-api.service", "systemd/llm-manager-engine@.service", "systemd/llm-dual.service"):
+    component_registry_path = _asset_path(asset_root, "config/component_registry.json")
+    component_snapshot: dict = {}
+    if component_registry_path.is_file():
+        try:
+            load_component_document(component_registry_path)
+            component_snapshot = ComponentRegistry(
+                component_registry_path,
+                engines_root=engines_root or Path("/srv/2bananas/engines"),
+            ).refresh()
+        except Exception as exc:
+            errors.append(f"invalid config/component_registry.json: {exc}")
+
+    for relative in (
+        "systemd/llm-manager-api.service",
+        "systemd/llm-manager-engine@.service",
+        "systemd/llm-dual.service",
+        "systemd/llm-sillytavern.service",
+        "systemd/llm-openclaw.service",
+        "systemd/llm-tgw-webui.service",
+    ):
         path = _asset_path(asset_root, relative)
         if not path.is_file():
             continue
@@ -121,6 +146,12 @@ def doctor(asset_root: Path) -> dict:
         "config_schema_version": CONFIG_SCHEMA_VERSION,
         "runtime_schema_version": RUNTIME_SCHEMA_VERSION,
         "checked_count": len(checked),
+        "host_prerequisites": {
+            key: value
+            for key, value in component_snapshot.get("components", {}).items()
+            if value.get("category") == "prerequisite"
+        },
+        "available_components": component_snapshot.get("available", {}),
         "errors": errors,
     }
 
@@ -137,7 +168,7 @@ def bootstrap(
     created: list[str] = []
     skipped: list[str] = []
     extra_dirs = [path for path in (systemd_dir, sudoers_dir, run_dir) if path is not None]
-    for path in (home / "run/state", home / "run/logs", home / "secrets", config_dir, web_dir, *extra_dirs):
+    for path in (home / "run/state", home / "run/logs", home / "secrets", home / "openclaw", config_dir, web_dir, *extra_dirs):
         path.mkdir(parents=True, exist_ok=True)
     (home / "secrets").chmod(0o700)
 
@@ -151,12 +182,16 @@ def bootstrap(
         "config/engine-small.env": config_dir / "engine-small.env",
         "config/engine-embed.env": config_dir / "engine-embed.env",
         "config/backend-pins.json": config_dir / "backend-pins.json",
+        "config/component_registry.json": config_dir / "component_registry.json",
     }
     if systemd_dir is not None:
         copies.update({
             "systemd/llm-manager-api.service": systemd_dir / "llm-manager-api.service",
             "systemd/llm-manager-engine@.service": systemd_dir / "llm-manager-engine@.service",
             "systemd/llm-dual.service": systemd_dir / "llm-dual.service",
+            "systemd/llm-sillytavern.service": systemd_dir / "llm-sillytavern.service",
+            "systemd/llm-openclaw.service": systemd_dir / "llm-openclaw.service",
+            "systemd/llm-tgw-webui.service": systemd_dir / "llm-tgw-webui.service",
         })
     if sudoers_dir is not None:
         copies["sudoers/llm-manager"] = sudoers_dir / "llm-manager"
@@ -211,10 +246,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--systemd-dir", type=Path, default=Path("/etc/systemd/system"))
     parser.add_argument("--sudoers-dir", type=Path, default=Path("/etc/sudoers.d"))
     parser.add_argument("--run-dir", type=Path, default=Path("/usr/share/llm-manager/run"))
+    parser.add_argument("--engines-root", type=Path, default=Path("/srv/2bananas/engines"))
     args = parser.parse_args(argv)
     asset_root = (args.asset_root or default_asset_root()).resolve()
     result = (
-        doctor(asset_root)
+        doctor(asset_root, args.engines_root)
         if args.command == "doctor"
         else bootstrap(
             asset_root,

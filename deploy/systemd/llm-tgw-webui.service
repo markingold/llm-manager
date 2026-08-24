@@ -1,0 +1,33 @@
+[Unit]
+Description=LLM Manager optional TextGen standalone WebUI/API
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=llm-manager
+Group=llm-manager
+WorkingDirectory=/srv/2bananas/engines/text-generation-webui
+Environment=LLM_MANAGER_HOME=/var/lib/llm-manager
+Environment=LLM_MANAGER_ENGINES_ROOT=/srv/2bananas/engines
+Environment=WEBUI_ROOT=/srv/2bananas/engines/text-generation-webui
+Environment=WEBUI_MODELS_DIR=/srv/2bananas/engines/models
+Environment=TGW_WEBUI_BIND_HOST=127.0.0.1
+Environment=TGW_WEBUI_PORT=7860
+EnvironmentFile=-/etc/llm-manager/llm-manager.env
+ExecStart=/srv/2bananas/engines/text-generation-webui/venv/bin/python /usr/share/llm-manager/run/launch_tgw.py --api-port 7860 --model webui_active_model --max-seq-len 8192 --listen-host 127.0.0.1
+Restart=on-failure
+RestartPreventExitStatus=78
+RestartSec=10
+TimeoutStartSec=180
+TimeoutStopSec=45
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/2bananas/engines
+
+[Install]
+WantedBy=multi-user.target

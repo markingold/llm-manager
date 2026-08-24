@@ -12,6 +12,9 @@ Group=llm-manager
 Environment=LLM_MANAGER_HOME=/var/lib/llm-manager
 Environment=LLM_MANAGER_CONFIG_DIR=/etc/llm-manager
 Environment=LLM_MANAGER_SECRETS_DIR=/var/lib/llm-manager/secrets
+Environment=LLM_MANAGER_ENGINES_ROOT=/srv/2bananas/engines
+Environment=SERVER_MODELS_DIR=/srv/2bananas/engines/models
+Environment=LLM_MANAGER_COMPONENT_REGISTRY=/etc/llm-manager/component_registry.json
 Environment=LOG_FORMAT=json
 Environment=LOG_LEVEL=INFO
 EnvironmentFile=-/etc/llm-manager/llm-manager.env
