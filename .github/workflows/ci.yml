@@ -39,8 +39,10 @@ jobs:
           python -m build
           python -m pip install --no-deps --target /tmp/llm-manager-wheel dist/*.whl
           cd /tmp
-          PYTHONPATH=/tmp/llm-manager-wheel python -m llm_manager.deployment doctor --asset-root /tmp/llm-manager-wheel/share/llm-manager
           install_root=$(mktemp -d /tmp/llm-manager-install.XXXXXX)
+          PYTHONPATH=/tmp/llm-manager-wheel python -m llm_manager.deployment doctor \
+            --asset-root /tmp/llm-manager-wheel/share/llm-manager \
+            --engines-root "$install_root/engines"
           PYTHONPATH=/tmp/llm-manager-wheel python -m llm_manager.deployment bootstrap \
             --asset-root /tmp/llm-manager-wheel/share/llm-manager \
             --home "$install_root/home" \
@@ -50,5 +52,9 @@ jobs:
             --sudoers-dir "$install_root/sudoers" \
             --run-dir "$install_root/run"
           test -f "$install_root/systemd/llm-manager-engine@.service"
+          test -f "$install_root/systemd/llm-sillytavern.service"
+          test -f "$install_root/systemd/llm-openclaw.service"
+          test -f "$install_root/etc/component_registry.json"
+          test -f "$install_root/web/js/domains/setup.js"
           test -x "$install_root/run/engine_launcher.py"
           PYTHONPATH=/tmp/llm-manager-wheel python -c 'from llm_manager.server import app; assert app.title == "LLM Manager API"'
