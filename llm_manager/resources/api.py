@@ -5,7 +5,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
 
-from .broker import ResourceBroker
+from .broker import ResourceBroker, ResourceManagerDisabled
 from .registry import RegistryError
 from .schemas import (
     BenchmarkSessionCreate,
@@ -15,6 +15,7 @@ from .schemas import (
     MeasurementCreate,
     ProfilePromotionRequest,
     ProfileUpsert,
+    ResourceControlUpdate,
     ResourceRequestCreate,
     RuntimeRegistration,
 )
@@ -31,12 +32,37 @@ def build_resource_router(provider: Callable[[], ResourceBroker]) -> APIRouter:
             raise HTTPException(404, f"resource object not found: {exc.args[0]}") from exc
         except ResourceConflict as exc:
             raise HTTPException(409, str(exc)) from exc
+        except ResourceManagerDisabled as exc:
+            raise HTTPException(
+                503,
+                {
+                    "code": "RESOURCE_MANAGER_DISABLED",
+                    "message": str(exc),
+                    "action": exc.action,
+                    "retryable": False,
+                },
+            ) from exc
         except RegistryError as exc:
             raise HTTPException(422, str(exc)) from exc
 
     @router.get("/status")
     def status():
         return call(lambda broker: broker.summary())
+
+    @router.get("/control")
+    def control():
+        return call(lambda broker: broker.control_status())
+
+    @router.put("/control")
+    def update_control(payload: ResourceControlUpdate):
+        return call(
+            lambda broker: broker.set_control(
+                payload.enabled,
+                expected_version=payload.expected_version,
+                actor=payload.actor,
+                reason=payload.reason,
+            )
+        )
 
     @router.get("/registry")
     def registry():

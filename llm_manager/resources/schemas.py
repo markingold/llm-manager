@@ -91,6 +91,19 @@ class DeviceStateUpdate(BaseModel):
     reason: str = Field(default="operator request", max_length=500)
 
 
+class ResourceControlUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+    expected_version: int | None = Field(default=None, ge=1)
+    actor: str = Field(default="dashboard", min_length=1, max_length=120)
+    reason: str = Field(
+        default="Operator changed resource manager state",
+        min_length=1,
+        max_length=500,
+    )
+
+
 class RuntimeRegistration(BaseModel):
     model_config = ConfigDict(extra="forbid", protected_namespaces=())
 

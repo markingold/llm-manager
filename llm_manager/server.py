@@ -517,8 +517,12 @@ async def _app_lifespan(_app: FastAPI):
     resource_broker = None
     if _env_flag(os.getenv("LLM_RESOURCE_MANAGER_AUTOSTART"), True):
         resource_broker = _resource_broker()
-        resource_broker.reconcile()
-        resource_broker.start()
+        # Runtime control is authoritative. Discovery is passive and remains
+        # useful while disabled; scheduling starts only after an explicit
+        # persisted enable transition and its grace period.
+        resource_broker.discover_runtimes()
+        if resource_broker.is_enabled():
+            resource_broker.start()
     start_companion_version_checks()
     log.info(
         "LLM Manager API started",

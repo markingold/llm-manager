@@ -366,6 +366,9 @@
   </header>
 
   <main>
+    <div id="resourceDisabledBanner" class="status warn" style="display:none" role="status">
+      Model manager is OFF. GPU/RAM telemetry remains visible, but llm-manager will not admit work or change running models and services.
+    </div>
     <section data-nav-section="operations">
     <div class="card" data-surface="read">
       <h2>Status</h2>
@@ -570,6 +573,13 @@
     <section data-nav-section="resources" style="display:none">
       <div class="card" data-surface="read">
         <h2>Resource Manager</h2>
+        <div class="row" style="margin-bottom:10px">
+          <label class="pill" for="resourceManagerToggle">
+            <input id="resourceManagerToggle" type="checkbox" role="switch" aria-label="Enable model manager scheduling and lifecycle automation" style="width:auto" />
+            <span id="resourceManagerToggleLabel">Manager OFF</span>
+          </label>
+          <span id="resourceControlMeta" class="muted mono">control state loading…</span>
+        </div>
         <div class="row">
           <span id="resourceStatusPill" class="pill warn">lifecycle: …</span>
           <span id="resourceQueuePill" class="pill">queued: …</span>

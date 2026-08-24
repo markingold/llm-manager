@@ -27,6 +27,12 @@ from .store import ResourceConflict, ResourceNotFound, ResourceStore, utc_now
 from .telemetry import TelemetryCollector
 
 
+class ResourceManagerDisabled(RuntimeError):
+    def __init__(self, action: str):
+        super().__init__(f"resource manager is disabled; {action} was not attempted")
+        self.action = action
+
+
 class ResourceBroker:
     def __init__(
         self,
@@ -40,13 +46,75 @@ class ResourceBroker:
         self.store = ResourceStore(Path(database_path))
         self.store.sync_registry(self.registry)
         self.telemetry = telemetry or TelemetryCollector(self.registry.devices)
-        self.lifecycle = lifecycle or LifecycleManager(self.registry, self.store)
+        self.lifecycle = lifecycle or LifecycleManager(
+            self.registry,
+            self.store,
+            mutation_allowed=self.is_enabled,
+        )
         self._schedule_lock = threading.RLock()
         self._observation_lock = threading.RLock()
         self._observations: dict[str, dict[str, Any]] = {}
         self._stop = threading.Event()
         self._worker: threading.Thread | None = None
+        self._enable_not_before = 0.0
         self._sync_instances()
+
+    def is_enabled(self) -> bool:
+        return bool(self.store.get_control()["manager_enabled"])
+
+    def _require_enabled(self, action: str) -> None:
+        if not self.is_enabled():
+            raise ResourceManagerDisabled(action)
+
+    def control_status(self) -> dict[str, Any]:
+        control = self.store.get_control()
+        configured_automatic = bool(self.registry.policy.get("automatic_lifecycle_enabled"))
+        worker_running = bool(self._worker and self._worker.is_alive())
+        return {
+            **control,
+            "configured_automatic_lifecycle_enabled": configured_automatic,
+            "effective_automatic_lifecycle_enabled": bool(
+                control["manager_enabled"] and configured_automatic and worker_running
+            ),
+            "worker_running": worker_running,
+            "disabled_behavior": "passive_telemetry_no_admission_no_lifecycle_mutation",
+        }
+
+    def set_control(
+        self,
+        enabled: bool,
+        *,
+        expected_version: int | None,
+        actor: str,
+        reason: str,
+    ) -> dict[str, Any]:
+        with self._schedule_lock:
+            control = self.store.update_control(
+                enabled,
+                expected_version=expected_version,
+                actor=actor,
+                reason=reason,
+            )
+            if control["manager_enabled"]:
+                grace = max(0.0, float(os.getenv("LLM_RESOURCE_ENABLE_GRACE_SECONDS", "10")))
+                self._enable_not_before = time.monotonic() + grace
+            else:
+                self._stop.set()
+        if control["manager_enabled"]:
+            try:
+                self.start()
+            except Exception:
+                self.store.update_control(
+                    False,
+                    expected_version=int(control["version"]),
+                    actor="resource-manager",
+                    reason="Enable transition rolled back because scheduler initialization failed",
+                )
+                self.stop()
+                raise
+        else:
+            self.stop()
+        return self.control_status()
 
     def _sync_instances(self) -> None:
         for configured in self.registry.instances():
@@ -73,12 +141,16 @@ class ResourceBroker:
                 )
             )
 
-    def start(self) -> None:
-        if self._worker and self._worker.is_alive():
-            return
-        self._stop.clear()
-        self._worker = threading.Thread(target=self._loop, daemon=True, name="llm-resource-scheduler")
-        self._worker.start()
+    def start(self) -> bool:
+        with self._schedule_lock:
+            if not self.is_enabled():
+                return False
+            if self._worker and self._worker.is_alive():
+                return True
+            self._stop.clear()
+            self._worker = threading.Thread(target=self._loop, daemon=True, name="llm-resource-scheduler")
+            self._worker.start()
+            return True
 
     def stop(self) -> None:
         self._stop.set()
@@ -90,14 +162,20 @@ class ResourceBroker:
     def _loop(self) -> None:
         interval = max(0.5, float(os.getenv("LLM_RESOURCE_SCHEDULER_INTERVAL_SECONDS", "2")))
         while not self._stop.wait(interval):
+            if time.monotonic() < self._enable_not_before:
+                continue
             try:
                 self.tick()
+            except ResourceManagerDisabled:
+                self._stop.set()
+                return
             except Exception:
                 # API state and structured resource events retain actionable
                 # failures. A scheduler iteration must never kill the worker.
                 continue
 
     def reconcile(self) -> dict[str, Any]:
+        self._require_enabled("reconciliation")
         expired = self.store.expire_stale_leases()
         discovery = self.discover_runtimes()
         scheduled = self.tick()
@@ -192,6 +270,7 @@ class ResourceBroker:
         }
 
     def create_request(self, payload: ResourceRequestCreate, *, schedule: bool = True) -> dict[str, Any]:
+        self._require_enabled("resource admission")
         workload = self.registry.workload(payload.workload.id, payload.workload.revision)
         shape = self.registry.validate_shape(workload, payload.shape)
         priority_class = payload.priority_class or str(workload["priority_class"])
@@ -239,6 +318,7 @@ class ResourceBroker:
 
     def tick(self) -> dict[str, Any]:
         with self._schedule_lock:
+            self._require_enabled("scheduler tick")
             expired = self.store.expire_stale_leases()
             self._sample_observations()
             pending = self.store.list_requests(
@@ -257,7 +337,7 @@ class ResourceBroker:
             return {"expired": expired, "scheduled": scheduled, "waiting": waiting, "restored": restored}
 
     def _restore_desired(self, *, pending_count: int) -> list[dict[str, Any]]:
-        if pending_count or not bool(self.registry.policy.get("automatic_lifecycle_enabled")):
+        if not self.is_enabled() or pending_count or not bool(self.registry.policy.get("automatic_lifecycle_enabled")):
             return []
         results: list[dict[str, Any]] = []
         active_devices = set(self.store.active_reserved_by_device())
@@ -287,6 +367,7 @@ class ResourceBroker:
 
     def schedule_request(self, request_id: str, *, dry_run: bool = False) -> dict[str, Any]:
         with self._schedule_lock:
+            self._require_enabled("request planning" if dry_run else "request scheduling")
             request = self.store.get_request(request_id)
             if request["state"] in TERMINAL_REQUEST_STATES or request.get("allocation"):
                 return request
@@ -588,7 +669,7 @@ class ResourceBroker:
         return conflicts
 
     def _drain_conflicts(self, conflicts: list[dict[str, Any]]) -> bool:
-        if not bool(self.registry.policy.get("automatic_lifecycle_enabled")):
+        if not self.is_enabled() or not bool(self.registry.policy.get("automatic_lifecycle_enabled")):
             return False
         for runtime in conflicts:
             if not self.lifecycle.begin_drain(runtime):
@@ -667,7 +748,7 @@ class ResourceBroker:
         request = self.store.get_request(request_id)
         allocation = request.get("allocation") or {}
         runtime_id = str(allocation.get("runtime_instance_id") or "")
-        if runtime_id:
+        if runtime_id and self.is_enabled():
             runtime = self.store.get_runtime(runtime_id)
             active, certain = self.lifecycle.active_work(runtime)
             if active:
@@ -688,6 +769,8 @@ class ResourceBroker:
         return result
 
     def _prepare_release(self, request: dict[str, Any]) -> None:
+        if not self.is_enabled():
+            return
         allocation = request.get("allocation") or {}
         workload = self.registry.workload(request["workload"]["id"], request["workload"]["revision"])
         if int(workload.get("warm_ttl_seconds") or 0) > 0:
@@ -829,11 +912,15 @@ class ResourceBroker:
     def summary(self) -> dict[str, Any]:
         pending = self.store.list_requests(states=["SUBMITTED", "PLANNING", "WAITING", "DRAINING", "PREPARING"])
         active = self.store.list_allocations(active_only=True)
+        control = self.control_status()
         return {
             "ok": True,
             "schema_version": self.store.runtime_store.schema_version(),
             "registry_schema_version": self.registry.document["schema_version"],
-            "automatic_lifecycle_enabled": bool(self.registry.policy.get("automatic_lifecycle_enabled")),
+            **control,
+            # Compatibility field now reflects effective automation, not only
+            # the static registry policy.
+            "automatic_lifecycle_enabled": control["effective_automatic_lifecycle_enabled"],
             "pending_requests": len(pending),
             "active_allocations": len(active),
             "quarantined_allocations": sum(1 for row in active if row["state"] == "QUARANTINED"),

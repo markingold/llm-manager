@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-RUNTIME_SCHEMA_VERSION = 4
+RUNTIME_SCHEMA_VERSION = 5
 
 
 def _utc_now() -> str:
@@ -173,6 +173,17 @@ class SQLiteRuntimeStore:
             ),
             4: (
                 "ALTER TABLE resource_runtime_instances ADD COLUMN preemptible INTEGER NOT NULL DEFAULT 0",
+            ),
+            5: (
+                "CREATE TABLE IF NOT EXISTS resource_control ("
+                "control_id INTEGER PRIMARY KEY CHECK(control_id = 1), "
+                "manager_enabled INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 1, "
+                "changed_at TEXT NOT NULL, changed_by TEXT NOT NULL DEFAULT 'migration', "
+                "reason TEXT NOT NULL DEFAULT 'Resource manager defaults to disabled until explicitly enabled')",
+                "INSERT OR IGNORE INTO resource_control("
+                "control_id,manager_enabled,version,changed_at,changed_by,reason"
+                ") VALUES (1,0,1,CURRENT_TIMESTAMP,'migration',"
+                "'Resource manager defaults to disabled until explicitly enabled')",
             ),
         }
         connection.execute("BEGIN IMMEDIATE")

@@ -8,6 +8,7 @@ const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 const gpuHistory = new Map();
 let resourcePollTimer = null;
 let resourcePollEpoch = 0;
+let resourceControlVersion = null;
 
 function textCell(value) {
   const cell = document.createElement("td");
@@ -255,12 +256,81 @@ export async function refreshResources({ recordHistory = pollingAllowed() } = {}
     api("/resources/requests?limit=100"),
     api("/resources/runtimes"),
   ]);
-  $("resourceStatusPill").textContent = status.automatic_lifecycle_enabled ? "lifecycle: automatic" : "lifecycle: observe only";
+  applyResourceControl(status);
+  $("resourceStatusPill").textContent = status.effective_automatic_lifecycle_enabled
+    ? "lifecycle: automatic"
+    : status.manager_enabled
+      ? "lifecycle: enabled / policy observe-only"
+      : "lifecycle: disabled";
   $("resourceQueuePill").textContent = `queued: ${status.pending_requests || 0}`;
   $("resourceAllocationsPill").textContent = `allocations: ${status.active_allocations || 0}`;
   applyTopology(topology, { recordHistory });
   renderRequests(requests.requests || []);
   renderRuntimes(runtimes.runtimes || []);
+}
+
+function applyResourceControl(control) {
+  const enabled = Boolean(control?.manager_enabled);
+  resourceControlVersion = Number.isInteger(Number(control?.version)) ? Number(control.version) : null;
+  const toggle = $("resourceManagerToggle");
+  if (toggle) {
+    toggle.checked = enabled;
+    toggle.disabled = false;
+    toggle.setAttribute("aria-checked", enabled ? "true" : "false");
+  }
+  const label = $("resourceManagerToggleLabel");
+  if (label) label.textContent = enabled ? "Manager ON" : "Manager OFF";
+  const meta = $("resourceControlMeta");
+  if (meta) {
+    const worker = control?.worker_running ? "worker running" : "worker stopped";
+    meta.textContent = `v${control?.version ?? "?"} · ${worker} · ${control?.changed_by || "unknown"} · ${control?.changed_at || "unknown time"}`;
+    meta.title = control?.reason || "";
+  }
+  const banner = $("resourceDisabledBanner");
+  if (banner) banner.style.display = enabled ? "none" : "";
+  const tick = $("resourceTickBtn");
+  if (tick) {
+    tick.disabled = !enabled;
+    tick.title = enabled ? "" : "Enable model manager before running the scheduler.";
+  }
+}
+
+async function refreshResourceControl() {
+  const control = await api("/resources/control");
+  applyResourceControl(control);
+  return control;
+}
+
+async function updateResourceControl(enabled) {
+  const toggle = $("resourceManagerToggle");
+  if (enabled && !window.confirm(
+    "Enable model manager automation? It will wait through a startup grace period before scheduling or changing runtimes."
+  )) {
+    if (toggle) toggle.checked = false;
+    return;
+  }
+  if (toggle) toggle.disabled = true;
+  try {
+    const control = await api("/resources/control", {
+      method: "PUT",
+      body: {
+        enabled,
+        expected_version: resourceControlVersion,
+        actor: "dashboard",
+        reason: enabled
+          ? "Operator enabled model manager from the Resources tab"
+          : "Operator disabled model manager from the Resources tab",
+      },
+    });
+    applyResourceControl(control);
+    setStatus(`Model manager is now ${enabled ? "enabled" : "disabled"}.`, enabled ? "ok" : "warn");
+    if (pollingAllowed()) await refreshResources();
+  } catch (error) {
+    await refreshResourceControl().catch(() => {});
+    setStatus(`Model manager control failed: ${error.message}`, "bad");
+  } finally {
+    if (toggle) toggle.disabled = false;
+  }
 }
 
 function stopResourcePolling() {
@@ -320,6 +390,7 @@ export function wireResourcesDomain() {
   $("resourceRefreshBtn")?.addEventListener("click", () => refreshResources().catch((error) => setStatus(error.message, "bad")));
   $("resourceDiscoverBtn")?.addEventListener("click", () => action("/resources/discover", "Discovering runtimes").catch((error) => setStatus(error.message, "bad")));
   $("resourceTickBtn")?.addEventListener("click", () => action("/resources/scheduler/tick", "Running scheduler").catch((error) => setStatus(error.message, "bad")));
+  $("resourceManagerToggle")?.addEventListener("change", (event) => updateResourceControl(Boolean(event.target.checked)));
   window.addEventListener("llm-manager:navigation", (event) => {
     if (event.detail?.section === "resources") startResourcePolling();
     else stopResourcePolling();
@@ -328,6 +399,7 @@ export function wireResourcesDomain() {
     if (pollingAllowed()) startResourcePolling();
     else stopResourcePolling();
   });
+  refreshResourceControl().catch((error) => setStatus(`Resource control: ${error.message}`, "warn"));
   if (pollingAllowed()) startResourcePolling();
   else stopResourcePolling();
 }

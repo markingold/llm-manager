@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urljoin, urlsplit
@@ -37,10 +38,27 @@ class RuntimeProbe:
 
 
 class LifecycleManager:
-    def __init__(self, registry: WorkloadRegistry, store: ResourceStore, *, http: Any = requests):
+    def __init__(
+        self,
+        registry: WorkloadRegistry,
+        store: ResourceStore,
+        *,
+        http: Any = requests,
+        mutation_allowed: Callable[[], bool] | None = None,
+    ):
         self.registry = registry
         self.store = store
         self.http = http
+        self._mutation_allowed = mutation_allowed or (lambda: True)
+
+    def _disabled_probe(self, runtime: dict[str, Any] | None = None) -> RuntimeProbe:
+        row = runtime or {}
+        return RuntimeProbe(
+            False,
+            str(row.get("endpoint") or "") or None,
+            row.get("model_identity"),
+            "resource manager is disabled; lifecycle mutation was not attempted",
+        )
 
     def resolve_instance(
         self,
@@ -127,6 +145,8 @@ class LifecycleManager:
         )
         if not automatic:
             return instance, probe
+        if not self._mutation_allowed():
+            return instance, self._disabled_probe(instance)
         if definition.get("lifecycle") != "systemd":
             return instance, RuntimeProbe(False, endpoint, None, "runtime is not startable by an allowlisted adapter")
         unit = instance.get("unit_name")
@@ -143,6 +163,8 @@ class LifecycleManager:
         return instance, RuntimeProbe(False, endpoint, None, last.detail or "runtime did not become ready")
 
     def begin_drain(self, runtime: dict[str, Any]) -> bool:
+        if not self._mutation_allowed():
+            return False
         if runtime.get("pinned") or not runtime.get("preemptible") or int(runtime.get("in_flight") or 0) > 0:
             return False
         endpoint = str(runtime.get("endpoint") or "")
@@ -195,6 +217,8 @@ class LifecycleManager:
         return False, False
 
     def unload(self, runtime: dict[str, Any]) -> RuntimeProbe:
+        if not self._mutation_allowed():
+            return self._disabled_probe(runtime)
         definition = self.registry.runtime(str(runtime["definition_id"]))
         endpoint = str(runtime.get("endpoint") or "")
         unload_path = str(definition.get("unload_path") or "").strip()
@@ -218,6 +242,8 @@ class LifecycleManager:
         return RuntimeProbe(False, endpoint or None, runtime.get("model_identity"), "no enabled unload/stop adapter")
 
     def restore(self, runtime: dict[str, Any]) -> RuntimeProbe:
+        if not self._mutation_allowed():
+            return self._disabled_probe(runtime)
         definition = self.registry.runtime(str(runtime["definition_id"]))
         endpoint = str(runtime.get("endpoint") or "")
         current = self.probe(definition, endpoint)

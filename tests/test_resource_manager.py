@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from llm_manager.resources.activity import ACTIVITY, RuntimeDrainingError
 from llm_manager.resources.api import build_resource_router
-from llm_manager.resources.broker import ResourceBroker
+from llm_manager.resources.broker import ResourceBroker, ResourceManagerDisabled
 from llm_manager.resources.lifecycle import LifecycleManager, RuntimeProbe
 from llm_manager.resources.schemas import (
     BenchmarkSessionCreate,
@@ -100,6 +100,12 @@ class ReadyLifecycle:
 
 def broker(tmp_path: Path) -> ResourceBroker:
     instance = ResourceBroker(tmp_path / "runtime.db", REGISTRY, telemetry=StaticTelemetry())
+    instance.store.update_control(
+        True,
+        expected_version=1,
+        actor="test",
+        reason="Enable resource scheduling for existing broker tests",
+    )
     instance.lifecycle = ReadyLifecycle(instance.store)
     for runtime in instance.store.list_runtimes():
         instance.store.update_runtime(runtime["runtime_id"], observed_state="stopped")
@@ -131,7 +137,132 @@ def test_schema_v3_creates_resource_tables(tmp_path: Path):
         "resource_allocations",
         "resource_leases",
         "resource_events",
+        "resource_control",
     }.issubset(tables)
+
+
+def test_resource_manager_defaults_off_and_control_is_versioned(tmp_path: Path):
+    manager = ResourceBroker(tmp_path / "control.db", REGISTRY, telemetry=StaticTelemetry())
+    initial = manager.control_status()
+    assert initial["manager_enabled"] is False
+    assert initial["worker_running"] is False
+    assert manager.start() is False
+
+    enabled = manager.set_control(
+        True,
+        expected_version=initial["version"],
+        actor="operator",
+        reason="controlled test enable",
+    )
+    assert enabled["manager_enabled"] is True
+    assert enabled["worker_running"] is True
+
+    with pytest.raises(ResourceConflict, match="version changed"):
+        manager.set_control(
+            False,
+            expected_version=initial["version"],
+            actor="stale-client",
+            reason="stale request",
+        )
+
+    disabled = manager.set_control(
+        False,
+        expected_version=enabled["version"],
+        actor="operator",
+        reason="controlled test disable",
+    )
+    assert disabled["manager_enabled"] is False
+    assert disabled["worker_running"] is False
+    events = manager.store.list_events(limit=10)
+    assert [row["event_type"] for row in events[:2]] == [
+        "resource_manager.disabled",
+        "resource_manager.enabled",
+    ]
+
+
+def test_disabled_manager_refuses_admission_and_scheduler_without_lifecycle_calls(tmp_path: Path):
+    manager = ResourceBroker(tmp_path / "disabled.db", REGISTRY, telemetry=StaticTelemetry())
+
+    class NoMutationLifecycle(ReadyLifecycle):
+        def prepare(self, *_args, **_kwargs):
+            pytest.fail("disabled manager must not prepare a runtime")
+
+        def begin_drain(self, *_args, **_kwargs):
+            pytest.fail("disabled manager must not drain a runtime")
+
+        def unload(self, *_args, **_kwargs):
+            pytest.fail("disabled manager must not unload a runtime")
+
+    manager.lifecycle = NoMutationLifecycle(manager.store)
+    with pytest.raises(ResourceManagerDisabled, match="resource manager is disabled"):
+        manager.create_request(h3_request("disabled"))
+    with pytest.raises(ResourceManagerDisabled, match="resource manager is disabled"):
+        manager.tick()
+    with pytest.raises(ResourceManagerDisabled, match="resource manager is disabled"):
+        manager.reconcile()
+
+
+def test_disabling_does_not_unload_when_active_lease_finishes(tmp_path: Path):
+    manager = broker(tmp_path)
+    request = manager.create_request(h3_request("finish-while-disabled"))
+    token = request["allocation"]["fencing_token"]
+    control = manager.store.get_control()
+    manager.store.update_control(
+        False,
+        expected_version=control["version"],
+        actor="test",
+        reason="prove cleanup is metadata-only while disabled",
+    )
+
+    class CleanupWithoutUnload(ReadyLifecycle):
+        def unload(self, *_args, **_kwargs):
+            pytest.fail("finishing a lease while disabled must not unload its runtime")
+
+    manager.lifecycle = CleanupWithoutUnload(manager.store)
+    completed = manager.finish(
+        request["request_id"],
+        LeaseAction(fencing_token=token, details={"finished_while_disabled": True}),
+        "completed",
+    )
+    assert completed["state"] == "COMPLETED"
+    assert completed["allocation"]["state"] == "RELEASED"
+
+
+def test_disabled_http_contract_is_typed_and_passive_status_stays_available(tmp_path: Path):
+    manager = ResourceBroker(tmp_path / "disabled-http.db", REGISTRY, telemetry=StaticTelemetry())
+    app = FastAPI()
+    app.include_router(build_resource_router(lambda: manager))
+    client = TestClient(app)
+
+    assert client.get("/resources/status").status_code == 200
+    assert client.get("/resources/topology").status_code == 200
+    response = client.post("/resources/requests", json=h3_request("disabled-http").model_dump())
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "RESOURCE_MANAGER_DISABLED"
+
+    initial = client.get("/resources/control").json()
+    enabled = client.put(
+        "/resources/control",
+        json={
+            "enabled": True,
+            "expected_version": initial["version"],
+            "actor": "test-client",
+            "reason": "exercise HTTP transition",
+        },
+    )
+    assert enabled.status_code == 200
+    assert enabled.json()["manager_enabled"] is True
+    current = enabled.json()
+    disabled = client.put(
+        "/resources/control",
+        json={
+            "enabled": False,
+            "expected_version": current["version"],
+            "actor": "test-client",
+            "reason": "restore disabled state",
+        },
+    )
+    assert disabled.json()["manager_enabled"] is False
 
 
 def test_request_gets_fenced_exclusive_allocation_and_completes(tmp_path: Path):

@@ -52,6 +52,78 @@ class ResourceStore:
     def connect(self):
         return self.runtime_store.connect()
 
+    def get_control(self) -> dict[str, Any]:
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT manager_enabled,version,changed_at,changed_by,reason "
+                "FROM resource_control WHERE control_id=1"
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("resource control row is missing")
+        return {
+            "manager_enabled": bool(row["manager_enabled"]),
+            "version": int(row["version"]),
+            "changed_at": str(row["changed_at"]),
+            "changed_by": str(row["changed_by"]),
+            "reason": str(row["reason"]),
+        }
+
+    def update_control(
+        self,
+        enabled: bool,
+        *,
+        expected_version: int | None,
+        actor: str,
+        reason: str,
+    ) -> dict[str, Any]:
+        actor_text = str(actor or "operator").strip()[:120] or "operator"
+        reason_text = str(reason or "Operator changed resource manager state").strip()[:500]
+        now = utc_now()
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    "SELECT manager_enabled,version,changed_at,changed_by,reason "
+                    "FROM resource_control WHERE control_id=1"
+                ).fetchone()
+                if row is None:
+                    raise RuntimeError("resource control row is missing")
+                current_version = int(row["version"])
+                current_enabled = bool(row["manager_enabled"])
+                if expected_version is not None and int(expected_version) != current_version:
+                    raise ResourceConflict(
+                        f"resource control version changed; expected {expected_version}, current {current_version}"
+                    )
+                if current_enabled == bool(enabled):
+                    connection.rollback()
+                    return {
+                        "manager_enabled": current_enabled,
+                        "version": current_version,
+                        "changed_at": str(row["changed_at"]),
+                        "changed_by": str(row["changed_by"]),
+                        "reason": str(row["reason"]),
+                    }
+                next_version = current_version + 1
+                connection.execute(
+                    "UPDATE resource_control SET manager_enabled=?,version=?,changed_at=?,changed_by=?,reason=? "
+                    "WHERE control_id=1",
+                    (int(bool(enabled)), next_version, now, actor_text, reason_text),
+                )
+                self._event(
+                    connection,
+                    event_type="resource_manager.enabled" if enabled else "resource_manager.disabled",
+                    actor=actor_text,
+                    before="enabled" if current_enabled else "disabled",
+                    after="enabled" if enabled else "disabled",
+                    reason="OPERATOR_CONTROL_CHANGE",
+                    details={"reason": reason_text, "control_version": next_version},
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return self.get_control()
+
     def sync_registry(self, registry: WorkloadRegistry) -> None:
         now = utc_now()
         configured_ids: set[str] = set()
