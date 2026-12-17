@@ -37,6 +37,15 @@ class RuntimeProbe:
     uncertain: bool = False
 
 
+@dataclass
+class SystemdState:
+    active: bool
+    main_pid: int
+    active_state: str
+    sub_state: str
+    detail: str | None = None
+
+
 class LifecycleManager:
     def __init__(
         self,
@@ -94,6 +103,22 @@ class LifecycleManager:
         identity = self._identity(runtime_definition, payload)
         return RuntimeProbe(True, endpoint, identity, None, payload if isinstance(payload, dict) else None)
 
+    def probe_instance(self, runtime_definition: dict[str, Any], instance: dict[str, Any]) -> RuntimeProbe:
+        """Probe readiness only when the configured unit can own the endpoint.
+
+        Loopback ports are shared host state. Without this check, a legacy or
+        duplicate unit on the same port can make a stopped instance look ready.
+        """
+        endpoint = instance.get("endpoint")
+        unit = str(instance.get("unit_name") or "").strip()
+        if runtime_definition.get("lifecycle") == "systemd" and unit:
+            state = self._systemd_state(unit)
+            if not state.active:
+                detail = state.detail or f"{unit} is {state.active_state}/{state.sub_state}"
+                uncertain = state.active_state not in {"inactive", "failed"}
+                return RuntimeProbe(False, endpoint, None, detail, uncertain=uncertain)
+        return self.probe(runtime_definition, endpoint)
+
     def prepare(
         self,
         workload: dict[str, Any],
@@ -105,7 +130,7 @@ class LifecycleManager:
         if instance is None:
             return None, RuntimeProbe(False, None, None, "no concrete runtime instance is registered for this device set")
         endpoint = instance.get("endpoint")
-        probe = self.probe(definition, endpoint)
+        probe = self.probe_instance(definition, instance)
         expected_model = str(shape.get("model") or "").strip()
         if probe.ready and workload.get("kind") == "llm" and expected_model and probe.identity != expected_model:
             probe = RuntimeProbe(
@@ -152,11 +177,14 @@ class LifecycleManager:
         unit = instance.get("unit_name")
         if not unit:
             return instance, RuntimeProbe(False, endpoint, None, "no concrete allowlisted systemd unit is registered")
-        self._systemctl(definition, unit, "start")
+        try:
+            self._systemctl(definition, unit, "start")
+        except LifecycleError as exc:
+            return instance, RuntimeProbe(False, endpoint, None, f"runtime start failed: {exc}")
         deadline = time.monotonic() + 90
         last = probe
         while time.monotonic() < deadline:
-            last = self.probe(definition, endpoint)
+            last = self.probe_instance(definition, instance)
             if last.ready:
                 return self.prepare(workload, devices, shape)
             time.sleep(1)
@@ -186,6 +214,11 @@ class LifecycleManager:
         activity = ACTIVITY.snapshot(endpoint)
         if int(activity.get("in_flight") or 0) > 0:
             return True, True
+        unit = str(runtime.get("unit_name") or "").strip()
+        if definition.get("lifecycle") == "systemd" and unit:
+            state = self._systemd_state(unit)
+            if not state.active and state.active_state in {"inactive", "failed"}:
+                return False, True
         if not endpoint:
             return False, False
         try:
@@ -230,14 +263,38 @@ class LifecycleManager:
                 response.raise_for_status()
             except Exception as exc:
                 return RuntimeProbe(False, endpoint, runtime.get("model_identity"), str(exc))
-            self.store.update_runtime(runtime["runtime_id"], observed_state="idle", model_identity=None)
+            if bool(definition.get("stop_after_unload")) and runtime.get("unit_name"):
+                settle_seconds = max(0.0, min(60.0, float(definition.get("unload_settle_seconds") or 0)))
+                if settle_seconds:
+                    # ComfyUI acknowledges /free before its prompt worker has
+                    # necessarily finished detaching model patches. Give that
+                    # worker a bounded grace period before systemd signals the
+                    # process, avoiding shutdown races and core dumps.
+                    time.sleep(settle_seconds)
+                try:
+                    self._systemctl(definition, str(runtime["unit_name"]), "stop")
+                except LifecycleError as exc:
+                    return RuntimeProbe(False, endpoint, runtime.get("model_identity"), f"runtime stop failed: {exc}")
+                stopped = self._wait_systemd_inactive(str(runtime["unit_name"]), timeout_seconds=30)
+                if not stopped:
+                    return RuntimeProbe(False, endpoint, runtime.get("model_identity"), "runtime unit did not stop")
+                self.store.update_runtime(
+                    runtime["runtime_id"], observed_state="stopped", accepting_work=False, model_identity=None
+                )
+            else:
+                self.store.update_runtime(runtime["runtime_id"], observed_state="idle", model_identity=None)
             return RuntimeProbe(True, endpoint, None, None)
         automatic = bool(self.registry.policy.get("automatic_lifecycle_enabled")) and bool(
             definition.get("automatic_lifecycle")
         )
         if automatic and definition.get("lifecycle") == "systemd" and runtime.get("unit_name"):
-            self._systemctl(definition, str(runtime["unit_name"]), "stop")
-            self.store.update_runtime(runtime["runtime_id"], observed_state="stopped", accepting_work=False)
+            try:
+                self._systemctl(definition, str(runtime["unit_name"]), "stop")
+            except LifecycleError as exc:
+                return RuntimeProbe(False, endpoint or None, runtime.get("model_identity"), f"runtime stop failed: {exc}")
+            if not self._wait_systemd_inactive(str(runtime["unit_name"]), timeout_seconds=30):
+                return RuntimeProbe(False, endpoint or None, runtime.get("model_identity"), "runtime unit did not stop")
+            self.store.update_runtime(runtime["runtime_id"], observed_state="stopped", accepting_work=False, model_identity=None)
             return RuntimeProbe(True, endpoint or None, None, None)
         return RuntimeProbe(False, endpoint or None, runtime.get("model_identity"), "no enabled unload/stop adapter")
 
@@ -246,7 +303,7 @@ class LifecycleManager:
             return self._disabled_probe(runtime)
         definition = self.registry.runtime(str(runtime["definition_id"]))
         endpoint = str(runtime.get("endpoint") or "")
-        current = self.probe(definition, endpoint)
+        current = self.probe_instance(definition, runtime)
         if current.ready:
             self.store.update_runtime(runtime["runtime_id"], observed_state="ready", accepting_work=True)
             ACTIVITY.set_accepting(endpoint, True)
@@ -256,11 +313,15 @@ class LifecycleManager:
         )
         if not automatic or definition.get("lifecycle") != "systemd" or not runtime.get("unit_name"):
             return RuntimeProbe(False, endpoint or None, None, "automatic restoration is disabled")
-        self._systemctl(definition, str(runtime["unit_name"]), "start")
+        try:
+            self._systemctl(definition, str(runtime["unit_name"]), "start")
+        except LifecycleError as exc:
+            self.store.update_runtime(runtime["runtime_id"], observed_state="failed", accepting_work=False)
+            return RuntimeProbe(False, endpoint or None, None, f"runtime start failed: {exc}")
         deadline = time.monotonic() + 120
         last = current
         while time.monotonic() < deadline:
-            last = self.probe(definition, endpoint)
+            last = self.probe_instance(definition, runtime)
             if last.ready:
                 self.store.update_runtime(runtime["runtime_id"], observed_state="ready", accepting_work=True)
                 ACTIVITY.set_accepting(endpoint, True)
@@ -284,6 +345,55 @@ class LifecycleManager:
         if definition["backend_type"] == "wan-diffusers":
             return (str(payload.get("model") or "") or None) if payload.get("loaded") else None
         return None
+
+    @staticmethod
+    def _systemd_state(unit: str) -> SystemdState:
+        try:
+            result = subprocess.run(
+                [
+                    "systemctl",
+                    "show",
+                    unit,
+                    "--property=ActiveState,SubState,MainPID",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except Exception as exc:
+            return SystemdState(False, 0, "unknown", "unknown", str(exc))
+        values = {}
+        for line in (result.stdout or "").splitlines():
+            key, separator, value = line.partition("=")
+            if separator:
+                values[key.strip()] = value.strip()
+        active_state = values.get("ActiveState", "unknown")
+        sub_state = values.get("SubState", "unknown")
+        try:
+            main_pid = int(values.get("MainPID", "0"))
+        except ValueError:
+            main_pid = 0
+        detail = None
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "systemctl show failed").strip()[-500:]
+        return SystemdState(
+            bool(result.returncode == 0 and active_state == "active" and main_pid > 0),
+            main_pid,
+            active_state,
+            sub_state,
+            detail,
+        )
+
+    @classmethod
+    def _wait_systemd_inactive(cls, unit: str, *, timeout_seconds: float) -> bool:
+        deadline = time.monotonic() + max(0.1, timeout_seconds)
+        while time.monotonic() < deadline:
+            state = cls._systemd_state(unit)
+            if not state.active and state.active_state in {"inactive", "failed"}:
+                return True
+            time.sleep(0.25)
+        return False
 
     @staticmethod
     def _systemctl(definition: dict[str, Any], unit: str, action: str) -> None:

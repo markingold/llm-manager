@@ -5,6 +5,8 @@
       "id": "cuda:physical:0",
       "kind": "cuda",
       "physical_index": 0,
+      "uuid": "GPU-cbe856f2-c6b0-3c24-2273-123792e1b297",
+      "pci_bus_id": "00000000:01:00.0",
       "name": "NVIDIA RTX 3090 GPU 0",
       "total_memory_mib": 24576,
       "safety_reserve_mib": 1536,
@@ -14,6 +16,8 @@
       "id": "cuda:physical:1",
       "kind": "cuda",
       "physical_index": 1,
+      "uuid": "GPU-42ee5899-44e5-769d-2967-c5221a71433f",
+      "pci_bus_id": "00000000:0A:00.0",
       "name": "NVIDIA RTX 3090 GPU 1",
       "total_memory_mib": 24576,
       "safety_reserve_mib": 384,
@@ -26,7 +30,7 @@
       "revision": 1,
       "backend_type": "openai-compatible",
       "lifecycle": "systemd",
-      "unit_allowlist": ["llm-a.service", "llm-b.service", "llm-c.service", "llm-embed.service", "llm-dual.service"],
+      "unit_allowlist": ["llm-a.service", "llm-a-gpu1.service", "llm-b.service", "llm-c.service", "llm-embed.service", "llm-dual.service"],
       "endpoint_template": "http://127.0.0.1:{port}",
       "readiness_path": "/v1/models",
       "unload_path": null,
@@ -39,23 +43,26 @@
       "backend_type": "tgw",
       "lifecycle": "systemd",
       "unit_allowlist": ["llm-tgw-webui.service"],
-      "endpoint_template": "http://127.0.0.1:5000",
+      "endpoint_template": "http://127.0.0.1:8510",
       "readiness_path": "/v1/models",
       "unload_path": null,
       "supported_device_counts": [1],
-      "automatic_lifecycle": true
+      "automatic_lifecycle": true,
+      "stop_after_unload": true
     },
     {
       "id": "creative-a1111",
       "revision": 1,
       "backend_type": "a1111",
       "lifecycle": "systemd",
-      "unit_allowlist": ["sd-webui.service", "creative-studio-a1111-gpu0.service"],
+      "unit_allowlist": ["creative-studio-a1111-gpu0.service", "creative-studio-a1111-gpu1.service"],
       "endpoint_template": "http://127.0.0.1:7861",
       "readiness_path": "/sdapi/v1/options",
       "unload_path": "/sdapi/v1/unload-checkpoint",
       "supported_device_counts": [1],
-      "automatic_lifecycle": true
+      "automatic_lifecycle": true,
+      "stop_after_unload": true,
+      "unload_settle_seconds": 2
     },
     {
       "id": "creative-comfy",
@@ -67,7 +74,9 @@
       "readiness_path": "/system_stats",
       "unload_path": "/free",
       "supported_device_counts": [1],
-      "automatic_lifecycle": true
+      "automatic_lifecycle": true,
+      "stop_after_unload": true,
+      "unload_settle_seconds": 5
     },
     {
       "id": "creative-h3-comfy",
@@ -79,7 +88,9 @@
       "readiness_path": "/system_stats",
       "unload_path": "/free",
       "supported_device_counts": [1],
-      "automatic_lifecycle": true
+      "automatic_lifecycle": true,
+      "stop_after_unload": true,
+      "unload_settle_seconds": 5
     },
     {
       "id": "creative-wan-worker",
@@ -91,7 +102,9 @@
       "readiness_path": "/health",
       "unload_path": "/unload",
       "supported_device_counts": [1],
-      "automatic_lifecycle": true
+      "automatic_lifecycle": true,
+      "stop_after_unload": true,
+      "unload_settle_seconds": 2
     }
   ],
   "instances": [
@@ -101,7 +114,17 @@
       "devices": ["cuda:physical:0"],
       "endpoint": "http://127.0.0.1:8500",
       "unit_name": "llm-a.service",
-      "desired_state": "ready",
+      "desired_state": "on-demand",
+      "model_identity": null,
+      "preemptible": true
+    },
+    {
+      "id": "llm-chat-gpu1",
+      "runtime_id": "llm-slot",
+      "devices": ["cuda:physical:1"],
+      "endpoint": "http://127.0.0.1:8511",
+      "unit_name": "llm-a-gpu1.service",
+      "desired_state": "on-demand",
       "model_identity": null,
       "preemptible": true
     },
@@ -129,7 +152,7 @@
       "id": "llm-dual",
       "runtime_id": "llm-slot",
       "devices": ["cuda:physical:0", "cuda:physical:1"],
-      "endpoint": "http://127.0.0.1:8510",
+      "endpoint": "http://127.0.0.1:8520",
       "unit_name": "llm-dual.service",
       "desired_state": "on-demand",
       "model_identity": null,
@@ -141,19 +164,19 @@
       "devices": ["cuda:physical:0"],
       "endpoint": "http://127.0.0.1:8503",
       "unit_name": "llm-embed.service",
-      "desired_state": "ready",
+      "desired_state": "on-demand",
       "model_identity": "BAAI/bge-small-en-v1.5",
       "preemptible": true
     },
     {
       "id": "llm-tgw-standalone",
       "runtime_id": "standalone-tgw",
-      "devices": ["cuda:physical:0"],
-      "endpoint": "http://127.0.0.1:5000",
+      "devices": ["cuda:physical:1"],
+      "endpoint": "http://127.0.0.1:8510",
       "unit_name": "llm-tgw-webui.service",
       "desired_state": "on-demand",
       "model_identity": null,
-      "preemptible": false
+      "preemptible": true
     },
     {
       "id": "creative-a1111-gpu0",
@@ -170,7 +193,7 @@
       "runtime_id": "creative-a1111",
       "devices": ["cuda:physical:1"],
       "endpoint": "http://127.0.0.1:7861",
-      "unit_name": "sd-webui.service",
+      "unit_name": "creative-studio-a1111-gpu1.service",
       "desired_state": "on-demand",
       "model_identity": null,
       "preemptible": true
@@ -203,7 +226,7 @@
       "unit_name": "creative-studio-comfy-h3-gpu0.service",
       "desired_state": "on-demand",
       "model_identity": "minimax-h3",
-      "preemptible": false
+      "preemptible": true
     },
     {
       "id": "creative-wan-gpu0",
@@ -213,7 +236,7 @@
       "unit_name": "creative-studio-wan-gpu0.service",
       "desired_state": "on-demand",
       "model_identity": null,
-      "preemptible": false
+      "preemptible": true
     },
     {
       "id": "creative-wan-gpu1",
@@ -223,7 +246,7 @@
       "unit_name": "creative-studio-wan-gpu1.service",
       "desired_state": "on-demand",
       "model_identity": null,
-      "preemptible": false
+      "preemptible": true
     },
     {
       "id": "creative-h3-gpu1",
@@ -233,7 +256,7 @@
       "unit_name": "creative-studio-comfy-h3.service",
       "desired_state": "on-demand",
       "model_identity": "minimax-h3",
-      "preemptible": false
+      "preemptible": true
     }
   ],
   "workloads": [
@@ -255,7 +278,7 @@
           "device_count": {"type": "integer", "minimum": 1, "maximum": 2}
         }
       },
-      "placement": {"device_count": 1, "exclusive_gpu": false, "eligible_devices": ["cuda:physical:0", "cuda:physical:1"], "eligible_device_sets": [["cuda:physical:0"], ["cuda:physical:0", "cuda:physical:1"]], "runtime_instances": ["llm-chat", "llm-dual"]},
+      "placement": {"device_count": 1, "exclusive_gpu": false, "eligible_devices": ["cuda:physical:0", "cuda:physical:1"], "eligible_device_sets": [["cuda:physical:0"], ["cuda:physical:1"], ["cuda:physical:0", "cuda:physical:1"]], "runtime_instances": ["llm-chat", "llm-chat-gpu1", "llm-dual"]},
       "priority_class": "text-interactive",
       "preemptible_when_idle": true,
       "warm_ttl_seconds": 300
@@ -344,7 +367,7 @@
           "upscale": {"type": "boolean"}
         }
       },
-      "placement": {"device_count": 1, "exclusive_gpu": true, "eligible_devices": ["cuda:physical:1"], "runtime_instances": ["creative-a1111-gpu1"]},
+      "placement": {"device_count": 1, "exclusive_gpu": true, "eligible_devices": ["cuda:physical:0", "cuda:physical:1"], "eligible_device_sets": [["cuda:physical:0"], ["cuda:physical:1"]], "runtime_instances": ["creative-a1111-gpu0", "creative-a1111-gpu1"]},
       "priority_class": "creative-interactive",
       "preemptible_when_idle": false,
       "warm_ttl_seconds": 60
@@ -369,7 +392,7 @@
           "workflow_hash": {"type": "string", "maxLength": 128}
         }
       },
-      "placement": {"device_count": 1, "exclusive_gpu": true, "eligible_devices": ["cuda:physical:1"], "runtime_instances": ["creative-comfy-gpu1"]},
+      "placement": {"device_count": 1, "exclusive_gpu": true, "eligible_devices": ["cuda:physical:0", "cuda:physical:1"], "eligible_device_sets": [["cuda:physical:0"], ["cuda:physical:1"]], "runtime_instances": ["creative-comfy-gpu0", "creative-comfy-gpu1"]},
       "priority_class": "creative-interactive",
       "preemptible_when_idle": false,
       "warm_ttl_seconds": 60
@@ -393,7 +416,7 @@
           "audio": {"type": "boolean"}
         }
       },
-      "placement": {"device_count": 1, "exclusive_gpu": true, "eligible_devices": ["cuda:physical:1"], "runtime_instances": ["creative-h3-gpu1"], "minimum_available_ram_mib": 36864},
+      "placement": {"device_count": 1, "exclusive_gpu": true, "eligible_devices": ["cuda:physical:0", "cuda:physical:1"], "eligible_device_sets": [["cuda:physical:0"], ["cuda:physical:1"]], "runtime_instances": ["creative-h3-gpu0", "creative-h3-gpu1"], "minimum_available_ram_mib": 36864},
       "priority_class": "creative-interactive",
       "preemptible_when_idle": false,
       "warm_ttl_seconds": 0
@@ -417,7 +440,7 @@
           "audio": {"type": "boolean"}
         }
       },
-      "placement": {"device_count": 1, "exclusive_gpu": true, "eligible_devices": ["cuda:physical:1"], "runtime_instances": ["creative-h3-gpu1"], "minimum_available_ram_mib": 36864},
+      "placement": {"device_count": 1, "exclusive_gpu": true, "eligible_devices": ["cuda:physical:0", "cuda:physical:1"], "eligible_device_sets": [["cuda:physical:0"], ["cuda:physical:1"]], "runtime_instances": ["creative-h3-gpu0", "creative-h3-gpu1"], "minimum_available_ram_mib": 36864},
       "priority_class": "creative-interactive",
       "preemptible_when_idle": false,
       "warm_ttl_seconds": 0
@@ -442,7 +465,7 @@
           "audio": {"type": "boolean"}
         }
       },
-      "placement": {"device_count": 1, "exclusive_gpu": true, "eligible_devices": ["cuda:physical:1"], "runtime_instances": ["creative-h3-gpu1"], "minimum_available_ram_mib": 36864},
+      "placement": {"device_count": 1, "exclusive_gpu": true, "eligible_devices": ["cuda:physical:0", "cuda:physical:1"], "eligible_device_sets": [["cuda:physical:0"], ["cuda:physical:1"]], "runtime_instances": ["creative-h3-gpu0", "creative-h3-gpu1"], "minimum_available_ram_mib": 36864},
       "priority_class": "creative-interactive",
       "preemptible_when_idle": false,
       "warm_ttl_seconds": 0
@@ -466,7 +489,7 @@
           "cpu_offload": {"type": "boolean"}
         }
       },
-      "placement": {"device_count": 1, "exclusive_gpu": true, "eligible_devices": ["cuda:physical:1"], "runtime_instances": ["creative-wan-gpu1"], "minimum_available_ram_mib": 24576},
+      "placement": {"device_count": 1, "exclusive_gpu": true, "eligible_devices": ["cuda:physical:0", "cuda:physical:1"], "eligible_device_sets": [["cuda:physical:0"], ["cuda:physical:1"]], "runtime_instances": ["creative-wan-gpu0", "creative-wan-gpu1"], "minimum_available_ram_mib": 24576},
       "priority_class": "creative-interactive",
       "preemptible_when_idle": false,
       "warm_ttl_seconds": 0
@@ -490,7 +513,7 @@
           "cpu_offload": {"type": "boolean"}
         }
       },
-      "placement": {"device_count": 1, "exclusive_gpu": true, "eligible_devices": ["cuda:physical:1"], "runtime_instances": ["creative-wan-gpu1"], "minimum_available_ram_mib": 24576},
+      "placement": {"device_count": 1, "exclusive_gpu": true, "eligible_devices": ["cuda:physical:0", "cuda:physical:1"], "eligible_device_sets": [["cuda:physical:0"], ["cuda:physical:1"]], "runtime_instances": ["creative-wan-gpu0", "creative-wan-gpu1"], "minimum_available_ram_mib": 24576},
       "priority_class": "creative-interactive",
       "preemptible_when_idle": false,
       "warm_ttl_seconds": 0

@@ -1,5 +1,5 @@
 [Unit]
-Description=LLM Manager explicit two-GPU runtime on :8510
+Description=LLM Manager explicit two-GPU runtime on :8520
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=60
@@ -11,11 +11,12 @@ User=llm-manager
 Group=llm-manager
 Environment=PYTHONUNBUFFERED=1
 Environment=LLM_MANAGER_HOME=/var/lib/llm-manager
-Environment=LLM_DUAL_CUDA_VISIBLE_DEVICES=0,1
+Environment=LLM_DUAL_CUDA_VISIBLE_DEVICES=GPU-cbe856f2-c6b0-3c24-2273-123792e1b297,GPU-42ee5899-44e5-769d-2967-c5221a71433f
+Environment=LLM_DUAL_PORT=8520
 EnvironmentFile=-/etc/llm-manager/dual-runtime.env
 ExecStart=/usr/bin/python3 /usr/share/llm-manager/run/launch_dual_runtime.py
 Restart=on-failure
-RestartPreventExitStatus=78
+RestartPreventExitStatus=75 78 124
 RestartSec=10
 TimeoutStartSec=300
 TimeoutStopSec=60

@@ -242,7 +242,10 @@ def test_repository_units_bound_restarts_and_suppress_static_config_errors():
     for path in unit_paths:
         content = path.read_text()
         assert "Restart=on-failure" in content
-        assert "RestartPreventExitStatus=78" in content
+        restart_prevent = next(
+            line for line in content.splitlines() if line.startswith("RestartPreventExitStatus=")
+        )
+        assert "78" in restart_prevent.split("=", 1)[1].split()
         assert "StartLimitIntervalSec=60" in content
         assert "StartLimitBurst=5" in content
         assert "Restart=always" not in content

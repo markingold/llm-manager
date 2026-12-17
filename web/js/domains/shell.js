@@ -1,4 +1,4 @@
-import { $ } from "../ui-core.js?v=20260823_1";
+import { $ } from "../ui-core.js?v=20260904_1";
 
 const NAV_SECTIONS = ["operations", "resources", "router", "evaluation", "providers-budget", "jobs", "setup"];
 const SURFACES = ["all", "read", "mutate"];

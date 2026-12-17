@@ -27,6 +27,7 @@ MODELS_DIR = os.getenv(
     "SERVER_MODELS_DIR",
     os.getenv("MODELS_DIR", "/srv/2bananas/engines/models"),
 )
+SUPPORTED_BACKENDS = {"tgw", "vllm", "tabbyapi", "llamacpp"}
 SLOT_MODES = ("chat", "intent", "small", "embed")
 DEFAULT_SLOT_BACKENDS = {"chat": "tgw", "intent": "tgw", "small": "tgw", "embed": "vllm"}
 PORT_TO_MODE = {"8500": "chat", "8501": "intent", "8502": "small", "8503": "embed"}
@@ -60,7 +61,6 @@ try:
     from llm_manager.model_inspector import detect_kind as _detect_kind
     from llm_manager.runtime_env import read_runtime_env as _read_runtime_env
 except Exception:
-    SUPPORTED_BACKENDS = frozenset({"tgw", "vllm", "tabbyapi", "llamacpp"})
     backend_supports_kind = None
     backend_supports_task = None
     probe_backend = None
@@ -150,19 +150,6 @@ def _runtime_settings_for_mode(mode: str) -> dict:
     return settings
 
 
-def _gpu_for_mode(mode: str) -> int | None:
-    """Return the explicitly persisted physical GPU for a managed UI slot."""
-    mode_key = _normalize_mode(mode)
-    slots = _read_state_object(SLOT_GPU_ASSIGNMENTS_PATH).get("slots", {})
-    if not isinstance(slots, dict):
-        return None
-    try:
-        device = int(str(slots.get(mode_key)).strip())
-    except (TypeError, ValueError):
-        return None
-    return device if 0 <= device <= 255 else None
-
-
 def _normalize_mode(mode: str | None) -> str:
     text = str(mode or "").strip().lower()
     if text == "util":
@@ -196,6 +183,19 @@ def _backend_for_mode(mode: str, env: dict[str, str] | None = None) -> str:
     backends = _read_slot_backends()
     backend = str(backends.get(mode_key, DEFAULT_SLOT_BACKENDS[mode_key]) or "tgw").strip().lower()
     return backend if backend in SUPPORTED_BACKENDS else "tgw"
+
+
+def _gpu_for_mode(mode: str) -> int | None:
+    """Return the explicitly persisted physical GPU for a managed UI slot."""
+    mode_key = _normalize_mode(mode)
+    slots = _read_state_object(SLOT_GPU_ASSIGNMENTS_PATH).get("slots", {})
+    if not isinstance(slots, dict):
+        return None
+    try:
+        device = int(str(slots.get(mode_key)).strip())
+    except (TypeError, ValueError):
+        return None
+    return device if 0 <= device <= 255 else None
 
 
 def _launcher_path_for_backend(backend: str) -> pathlib.Path:
@@ -504,17 +504,6 @@ def main():
         )
         return 0
 
-    if backend == "vllm":
-        vllm_python = str(os.getenv("VLLM_PYTHON_BIN", "") or "").strip()
-        if vllm_python:
-            _emit_event(
-                "engine.runtime_selected",
-                level="info",
-                message="Engine runtime selected",
-                mode=mode,
-                backend=backend,
-            )
-
     cmd = [
         sys.executable,
         str(launcher),
@@ -534,11 +523,18 @@ def main():
             cmd.append("--no-webui")
     else:
         slot_prefix = f"LLM_{mode.upper()}_"
+        runtime_gpu = str(runtime_env.get("LLM_RUNTIME_CUDA_VISIBLE_DEVICES") or "").strip()
         persisted_gpu = _gpu_for_mode(mode)
         cuda_visible_devices = (
-            str(persisted_gpu)
-            if persisted_gpu is not None
-            else str(runtime_env.get(f"{slot_prefix}CUDA_VISIBLE_DEVICES", runtime_env.get("CUDA_VISIBLE_DEVICES", "")) or "").strip()
+            runtime_gpu
+            or (str(persisted_gpu) if persisted_gpu is not None else "")
+            or str(
+                runtime_env.get(
+                    f"{slot_prefix}CUDA_VISIBLE_DEVICES",
+                    runtime_env.get("CUDA_VISIBLE_DEVICES", ""),
+                )
+                or ""
+            ).strip()
         )
         if cuda_visible_devices:
             cmd += ["--cuda-visible-devices", cuda_visible_devices]
@@ -546,31 +542,55 @@ def main():
             cmd += ["--task", "embed"]
         if backend == "vllm":
             gpu_memory = str(
-                runtime_env.get(f"{slot_prefix}VLLM_GPU_MEMORY_UTILIZATION", runtime_env.get("VLLM_GPU_MEMORY_UTILIZATION", "0.9"))
+                runtime_env.get(
+                    f"{slot_prefix}VLLM_GPU_MEMORY_UTILIZATION",
+                    runtime_env.get("VLLM_GPU_MEMORY_UTILIZATION", "0.9"),
+                )
             ).strip()
             tensor_parallel = str(
-                runtime_env.get(f"{slot_prefix}VLLM_TENSOR_PARALLEL_SIZE", runtime_env.get("VLLM_TENSOR_PARALLEL_SIZE", "1"))
+                runtime_env.get(
+                    f"{slot_prefix}VLLM_TENSOR_PARALLEL_SIZE",
+                    runtime_env.get("VLLM_TENSOR_PARALLEL_SIZE", "1"),
+                )
             ).strip()
             cmd += ["--gpu-memory-utilization", gpu_memory, "--tensor-parallel-size", tensor_parallel]
         if backend == "llamacpp":
-            parallel = str(runtime_settings.get(
-                "llama_cpp_parallel",
-                runtime_env.get(f"{slot_prefix}LLAMA_CPP_PARALLEL", runtime_env.get("LLAMA_CPP_PARALLEL", "1")),
-            ))
-            fit = str(runtime_settings.get(
-                "llama_cpp_fit",
-                runtime_env.get(f"{slot_prefix}LLAMA_CPP_FIT", runtime_env.get("LLAMA_CPP_FIT", "off")),
-            ))
+            parallel = str(
+                runtime_settings.get(
+                    "llama_cpp_parallel",
+                    runtime_env.get(
+                        f"{slot_prefix}LLAMA_CPP_PARALLEL",
+                        runtime_env.get("LLAMA_CPP_PARALLEL", "1"),
+                    ),
+                )
+            )
+            fit = str(
+                runtime_settings.get(
+                    "llama_cpp_fit",
+                    runtime_env.get(
+                        f"{slot_prefix}LLAMA_CPP_FIT",
+                        runtime_env.get("LLAMA_CPP_FIT", "off"),
+                    ),
+                )
+            )
             cmd += [
                 "--n-gpu-layers",
-                str(runtime_env.get(f"{slot_prefix}LLAMA_CPP_N_GPU_LAYERS", runtime_env.get("LLAMA_CPP_N_GPU_LAYERS", "-1"))),
+                str(
+                    runtime_env.get(
+                        f"{slot_prefix}LLAMA_CPP_N_GPU_LAYERS",
+                        runtime_env.get("LLAMA_CPP_N_GPU_LAYERS", "-1"),
+                    )
+                ),
                 "--parallel",
                 parallel,
                 "--fit",
                 fit,
             ]
             tensor_split = str(
-                runtime_env.get(f"{slot_prefix}LLAMA_CPP_TENSOR_SPLIT", runtime_env.get("LLAMA_CPP_TENSOR_SPLIT", ""))
+                runtime_env.get(
+                    f"{slot_prefix}LLAMA_CPP_TENSOR_SPLIT",
+                    runtime_env.get("LLAMA_CPP_TENSOR_SPLIT", ""),
+                )
             ).strip()
             if tensor_split:
                 cmd += ["--tensor-split", tensor_split]

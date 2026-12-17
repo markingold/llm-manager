@@ -92,6 +92,28 @@ Typical dual-3090 examples:
 
 ## Operational checks
 
+The Resources tab lists NVIDIA compute processes per GPU, with PID, process name,
+owning systemd service, and per-process VRAM when the driver provides it. Exact
+service matches also show the registered runtime and model. WSL/WDDM may report
+processes without memory amounts or reliable per-GPU placement; these entries
+show unavailable memory, never a guessed share of total usage. Display/driver
+memory is not necessarily attributed to a compute process. This view refreshes
+while the Resources tab is visible, including when the manager is OFF.
+
+Use **Unload** on a managed runtime or its process row to release its models.
+The manager must be ON. The API rechecks tracked requests, backend activity,
+pinning, preemptibility, and active/quarantined allocations. Existing activity
+adapters cannot detect every client that bypasses the manager and calls an LLM
+backend directly. Only registered unload adapters and allowlisted units can be
+controlled; unregistered processes must be managed in their owning application.
+Depending on the adapter, unloading can stop the entire runtime service.
+
+`POST /resources/runtimes/{id}/unload` records desired state `stopped` so background
+restoration, discovery, and manager restarts do not immediately reload the model.
+A new workload request can load the runtime again. Failed or unverified unloads
+return HTTP 409 and remain visible as uncertain; they are not reported as freed
+VRAM. A successful unload is recorded in resource events.
+
 ```bash
 curl -sS http://127.0.0.1:8101/resources/status
 curl -sS http://127.0.0.1:8101/resources/topology

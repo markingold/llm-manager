@@ -179,7 +179,11 @@ def build_resource_router(provider: Callable[[], ResourceBroker]) -> APIRouter:
 
     @router.get("/runtimes")
     def runtimes():
-        return call(lambda broker: {"runtimes": broker.store.list_runtimes()})
+        return call(lambda broker: {"runtimes": broker.runtime_views()})
+
+    @router.post("/runtimes/{runtime_id}/unload")
+    def unload_runtime(runtime_id: str):
+        return call(lambda broker: broker.unload_runtime(runtime_id))
 
     @router.post("/runtimes")
     def register_runtime(payload: RuntimeRegistration):

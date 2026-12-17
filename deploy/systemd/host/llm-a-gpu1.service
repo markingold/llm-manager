@@ -1,0 +1,33 @@
+[Unit]
+Description=LLM Engine A failover chat API on GPU 1 (:8511)
+After=network-online.target
+Wants=network-online.target
+Conflicts=llm-tgw-webui.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=nova
+WorkingDirectory=/srv/2bananas/engines/text-generation-webui
+Environment=HF_HUB_DISABLE_TELEMETRY=1
+Environment=GRADIO_ANALYTICS_ENABLED=False
+Environment=CUDA_VISIBLE_DEVICES=GPU-42ee5899-44e5-769d-2967-c5221a71433f
+Environment=LLM_RUNTIME_CUDA_VISIBLE_DEVICES=GPU-42ee5899-44e5-769d-2967-c5221a71433f
+Environment=LLM_MANAGER_HOME=/srv/2bananas/projects/llm-manager
+Environment=LLM_CHAT_API_BASE=http://127.0.0.1:8511
+Environment=LLM_CHAT_API_BASE_LLAMA_CPP=http://127.0.0.1:8511
+Environment=LLM_CHAT_API_BASE_TGW=http://127.0.0.1:8511
+Environment=LLM_CHAT_API_BASE_VLLM=http://127.0.0.1:8511
+Environment=LLM_CHAT_API_BASE_TABBYAPI=http://127.0.0.1:8511
+EnvironmentFile=-/etc/llm-manager/chat-runtime.env
+ExecStartPre=/usr/bin/timeout 20s /srv/2bananas/engines/text-generation-webui/venv/bin/python /srv/2bananas/projects/llm-manager/run/cuda_preflight.py
+ExecStart=/srv/2bananas/engines/text-generation-webui/venv/bin/python /srv/2bananas/projects/llm-manager/run/engine_launcher.py --api-port 8511 --model chat_active_model --max-seq-len 8192
+Restart=on-failure
+RestartPreventExitStatus=75 78 124
+RestartSec=10
+TimeoutStartSec=180
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target

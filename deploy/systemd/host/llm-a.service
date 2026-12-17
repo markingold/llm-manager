@@ -11,11 +11,13 @@ User=nova
 WorkingDirectory=/srv/2bananas/engines/text-generation-webui
 Environment=HF_HUB_DISABLE_TELEMETRY=1
 Environment=GRADIO_ANALYTICS_ENABLED=False
-Environment=CUDA_VISIBLE_DEVICES=0
+Environment=CUDA_VISIBLE_DEVICES=GPU-cbe856f2-c6b0-3c24-2273-123792e1b297
+Environment=LLM_RUNTIME_CUDA_VISIBLE_DEVICES=GPU-cbe856f2-c6b0-3c24-2273-123792e1b297
 Environment=LLM_MANAGER_HOME=/srv/2bananas/projects/llm-manager
+ExecStartPre=/usr/bin/timeout 20s /srv/2bananas/engines/text-generation-webui/venv/bin/python /srv/2bananas/projects/llm-manager/run/cuda_preflight.py
 ExecStart=/srv/2bananas/engines/text-generation-webui/venv/bin/python /srv/2bananas/projects/llm-manager/run/engine_launcher.py --api-port 8500 --model chat_active_model --max-seq-len 8192
 Restart=on-failure
-RestartPreventExitStatus=78
+RestartPreventExitStatus=75 78 124
 RestartSec=10
 TimeoutStartSec=180
 TimeoutStopSec=45

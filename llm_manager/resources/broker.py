@@ -52,11 +52,13 @@ class ResourceBroker:
             mutation_allowed=self.is_enabled,
         )
         self._schedule_lock = threading.RLock()
+        self._discovery_lock = threading.RLock()
         self._observation_lock = threading.RLock()
         self._observations: dict[str, dict[str, Any]] = {}
         self._stop = threading.Event()
         self._worker: threading.Thread | None = None
         self._enable_not_before = 0.0
+        self._last_discovery_monotonic = 0.0
         self._sync_instances()
 
     def is_enabled(self) -> bool:
@@ -133,7 +135,7 @@ class ResourceBroker:
                     endpoint=configured.get("endpoint"),
                     unit_name=configured.get("unit_name"),
                     observed_state=existing.get("observed_state") or "unknown",
-                    desired_state=configured.get("desired_state") or "stopped",
+                    desired_state=existing.get("desired_state") or configured.get("desired_state") or "stopped",
                     accepting_work=bool(existing.get("accepting_work")),
                     pinned=bool(existing.get("pinned")),
                     preemptible=bool(configured.get("preemptible", False)),
@@ -181,13 +183,36 @@ class ResourceBroker:
         scheduled = self.tick()
         return {"expired_leases": expired, "runtime_discovery": discovery, "scheduler": scheduled}
 
+    def refresh_runtime_discovery(self, *, force: bool = False) -> dict[str, Any] | None:
+        """Keep durable runtime ownership close to systemd/endpoint reality."""
+        interval = max(1.0, float(os.getenv("LLM_RESOURCE_DISCOVERY_INTERVAL_SECONDS", "10")))
+        now = time.monotonic()
+        if not force and now - self._last_discovery_monotonic < interval:
+            return None
+        with self._discovery_lock:
+            now = time.monotonic()
+            if not force and now - self._last_discovery_monotonic < interval:
+                return None
+            result = self.discover_runtimes()
+            self._last_discovery_monotonic = time.monotonic()
+            return result
+
     def discover_runtimes(self) -> dict[str, Any]:
+        with self._discovery_lock:
+            return self._discover_runtimes()
+
+    def _discover_runtimes(self) -> dict[str, Any]:
         configured = self.registry.instances()
         results: list[dict[str, Any]] = []
 
         def probe(instance: dict[str, Any]) -> dict[str, Any]:
             definition = self.registry.runtime(instance["runtime_id"])
-            result = self.lifecycle.probe(definition, instance.get("endpoint"))
+            probe_instance = getattr(self.lifecycle, "probe_instance", None)
+            result = (
+                probe_instance(definition, instance)
+                if callable(probe_instance)
+                else self.lifecycle.probe(definition, instance.get("endpoint"))
+            )
             activity = ACTIVITY.snapshot(instance.get("endpoint") or "")
             try:
                 existing = self.store.get_runtime(instance["id"])
@@ -203,7 +228,7 @@ class ResourceBroker:
                     "endpoint": instance.get("endpoint"),
                     "unit_name": instance.get("unit_name"),
                     "observed_state": "ready" if result.ready else ("unknown" if result.uncertain else "stopped"),
-                    "desired_state": instance.get("desired_state") or "stopped",
+                    "desired_state": existing.get("desired_state") or instance.get("desired_state") or "stopped",
                     "accepting_work": bool(result.ready and activity.get("accepting", True)),
                     "pinned": bool(existing.get("pinned")),
                     "preemptible": bool(instance.get("preemptible", False)),
@@ -241,23 +266,43 @@ class ResourceBroker:
         }
 
     def topology(self, *, refresh: bool = False) -> dict[str, Any]:
+        self.refresh_runtime_discovery(force=refresh)
         telemetry = self.telemetry.snapshot(force=refresh)
         observed = {str(row["device_id"]): row for row in telemetry.get("devices", [])}
         reserved = self.store.active_reserved_by_device()
+        runtimes = self.runtime_views()
+        by_unit: dict[str, list[dict[str, Any]]] = {}
+        for runtime in runtimes:
+            if runtime.get("unit_name"):
+                by_unit.setdefault(runtime["unit_name"], []).append(runtime)
         devices = []
         for row in self.store.list_devices():
             device_id = str(row["device_id"])
             measurement = observed.get(device_id, {})
+            health = str(measurement.get("health_state") or "").strip().lower()
+            if not health:
+                health = "healthy" if measurement.get("telemetry_confidence") == "verified" else "degraded"
+            self.store.update_device_health(device_id, health, measurement.get("uuid"))
+            processes = []
+            for process in measurement.get("processes", []):
+                matches = by_unit.get(process.get("unit_name"), [])
+                runtime = matches[0] if len(matches) == 1 else None
+                processes.append({
+                    **process,
+                    "runtime_id": runtime["runtime_id"] if runtime else None,
+                    "model_identity": runtime.get("model_identity") if runtime else None,
+                })
             devices.append(
                 {
                     **row,
+                    "health_state": health,
+                    "uuid": measurement.get("uuid") or row.get("uuid"),
                     "telemetry": measurement,
                     "allocation": reserved.get(device_id, {"reserved_memory_mib": 0, "exclusive": False}),
-                    "runtimes": [runtime for runtime in self.store.list_runtimes() if device_id in runtime["devices"]],
+                    "processes": processes,
+                    "runtimes": [runtime for runtime in runtimes if device_id in runtime["devices"]],
                 }
             )
-            health = "healthy" if measurement.get("telemetry_confidence") == "verified" else "degraded"
-            self.store.update_device_health(device_id, health, measurement.get("uuid"))
         return {
             "observed_at": telemetry.get("observed_at"),
             "telemetry_confidence": telemetry.get("confidence"),
@@ -267,7 +312,87 @@ class ResourceBroker:
             "host_memory": telemetry.get("host_memory"),
             "devices": devices,
             "activity": ACTIVITY.snapshot(),
+            "runtimes": runtimes,
         }
+
+    def _unload_blocker(self, runtime: dict[str, Any], allocations: list[dict[str, Any]]) -> str | None:
+        if not self.is_enabled():
+            return "Enable the resource manager to unload runtimes."
+        if runtime.get("pinned"):
+            return "Runtime is pinned."
+        if not runtime.get("preemptible"):
+            return "Runtime is not configured to allow unloading."
+        if runtime.get("observed_state") in {"starting", "loading", "draining"}:
+            return "Runtime is changing state."
+        if runtime.get("observed_state") == "stopped":
+            return "Runtime is already stopped."
+        if any(
+            row.get("runtime_instance_id") == runtime["runtime_id"]
+            or (runtime.get("endpoint") and row.get("endpoint") == runtime["endpoint"])
+            for row in allocations
+        ):
+            return "Runtime has an active or quarantined resource allocation."
+        activity = ACTIVITY.snapshot(runtime.get("endpoint") or "")
+        if max(int(runtime.get("in_flight") or 0), int(activity.get("in_flight") or 0)) > 0:
+            return "Runtime is processing a request."
+        definition = self.registry.runtime(runtime["definition_id"])
+        if definition.get("unload_path") and runtime.get("endpoint"):
+            return None
+        if (
+            self.registry.policy.get("automatic_lifecycle_enabled")
+            and definition.get("automatic_lifecycle")
+            and definition.get("lifecycle") == "systemd"
+            and runtime.get("unit_name") in definition.get("unit_allowlist", [])
+        ):
+            return None
+        return "No enabled unload adapter is registered."
+
+    def runtime_views(self) -> list[dict[str, Any]]:
+        allocations = self.store.list_allocations(active_only=True)
+        rows = self.store.list_runtimes()
+        for runtime in rows:
+            runtime["unload_blocked_reason"] = self._unload_blocker(runtime, allocations)
+            runtime["can_unload"] = runtime["unload_blocked_reason"] is None
+        return rows
+
+    def unload_runtime(self, runtime_id: str) -> dict[str, Any]:
+        # Serialize against scheduling and passive discovery, including the
+        # final idle check. Never accept a PID, endpoint, or unit from the UI.
+        with self._schedule_lock, self._discovery_lock:
+            self._require_enabled("runtime unload")
+            runtime = self.store.get_runtime(runtime_id)
+            reason = self._unload_blocker(runtime, self.store.list_allocations(active_only=True))
+            if reason:
+                raise ResourceConflict(reason)
+            endpoint = runtime.get("endpoint") or ""
+            accepting = ACTIVITY.snapshot(endpoint)["accepting"]
+            try:
+                drained = self.lifecycle.begin_drain(runtime)
+            except Exception:
+                ACTIVITY.set_accepting(endpoint, accepting)
+                raise
+            if not drained:
+                ACTIVITY.set_accepting(endpoint, accepting)
+                raise ResourceConflict("Runtime is busy or its idle state could not be verified.")
+            # Persist operator intent before releasing memory so neither
+            # discovery nor an API restart resurrects a manually unloaded model.
+            self.store.update_runtime(runtime_id, desired_state="stopped")
+            try:
+                result = self.lifecycle.unload(runtime)
+                if not result.ready:
+                    raise ResourceConflict(f"Runtime unload failed: {result.detail}")
+            except Exception as exc:
+                self.store.update_runtime(runtime_id, observed_state="unknown", accepting_work=False)
+                raise ResourceConflict(f"Runtime unload could not be verified: {exc}") from exc
+            updated = self.store.update_runtime(runtime_id, model_identity=None, accepting_work=False)
+            with self.store.connect() as connection, connection:
+                self.store._event(
+                    connection, event_type="runtime_unloaded", actor="operator", runtime_id=runtime_id,
+                    before=runtime["observed_state"], after=updated["observed_state"],
+                    details={"model_identity": runtime.get("model_identity"), "unit_name": runtime.get("unit_name")},
+                )
+            self.telemetry.snapshot(force=True)
+            return {"ok": True, "runtime": updated}
 
     def create_request(self, payload: ResourceRequestCreate, *, schedule: bool = True) -> dict[str, Any]:
         self._require_enabled("resource admission")
@@ -368,6 +493,7 @@ class ResourceBroker:
     def schedule_request(self, request_id: str, *, dry_run: bool = False) -> dict[str, Any]:
         with self._schedule_lock:
             self._require_enabled("request planning" if dry_run else "request scheduling")
+            self.refresh_runtime_discovery()
             request = self.store.get_request(request_id)
             if request["state"] in TERMINAL_REQUEST_STATES or request.get("allocation"):
                 return request
@@ -502,14 +628,28 @@ class ResourceBroker:
             }
 
         eligible_ids = placement.get("eligible_devices") or [row["device_id"] for row in self.store.list_devices()]
+        observed = {str(row["device_id"]): row for row in telemetry.get("devices", [])}
+        device_blockers: list[str] = []
         devices = [
             row
             for row in self.store.list_devices()
-            if row["device_id"] in eligible_ids and row["kind"] == "cuda" and row["administrative_state"] == "online"
+            if row["device_id"] in eligible_ids
+            and row["kind"] == "cuda"
+            and row["administrative_state"] == "online"
+            and self._measurement_schedulable(observed.get(str(row["device_id"]), {}))
         ]
+        for device_id in eligible_ids:
+            measurement = observed.get(str(device_id), {})
+            health = str(measurement.get("health_state") or "unknown")
+            if not self._measurement_schedulable(measurement):
+                detail = str(measurement.get("health_reason") or "fresh CUDA telemetry is unavailable")
+                device_blockers.append(f"{device_id} is {health}: {detail}")
+            elif measurement:
+                self.store.update_device_health(str(device_id), "healthy", measurement.get("uuid"))
         if len(devices) < requested_count:
-            return self._decision("WAITING", "NO_ELIGIBLE_DEVICE_SET", "Not enough eligible online GPU devices")
-        observed = {str(row["device_id"]): row for row in telemetry.get("devices", [])}
+            code = "GPU_LOST" if any(" is lost:" in row for row in device_blockers) else "NO_HEALTHY_GPU"
+            reason = " | ".join(device_blockers) or "Not enough eligible online and healthy GPU devices"
+            return self._decision("WAITING", code, reason)
         allocations = self.store.active_reserved_by_device()
         candidates: list[dict[str, Any]] = []
         blockers: list[str] = []
@@ -557,13 +697,14 @@ class ResourceBroker:
                 observed_free = observed.get(device_id, {}).get("free_memory_mib")
                 schedulable_remaining = int(device["schedulable_memory_mib"]) - int(current["reserved_memory_mib"])
                 if observed_free is None:
-                    effective_free = schedulable_remaining
-                else:
-                    # A verified matching warm runtime already owns some of the
-                    # observed used VRAM. Do not require that same reservation a
-                    # second time when admitting work to it.
-                    resident_credit = int(predicted["vram_per_device_mib"]) if warm_resident else 0
-                    effective_free = min(schedulable_remaining, int(observed_free) + resident_credit)
+                    allocation_conflict = True
+                    blockers.append(f"{device_id} has no fresh free-memory measurement")
+                    break
+                # A verified matching warm runtime already owns some of the
+                # observed used VRAM. Do not require that same reservation a
+                # second time when admitting work to it.
+                resident_credit = int(predicted["vram_per_device_mib"]) if warm_resident else 0
+                effective_free = min(schedulable_remaining, int(observed_free) + resident_credit)
                 capacity.append(effective_free)
                 observed_label = "unknown" if observed_free is None else f"{int(observed_free)} MiB"
                 capacity_details.append(
@@ -645,6 +786,18 @@ class ResourceBroker:
                 "warm_runtime_preferred": choice["score"] >= 1000,
             },
         }
+
+    @staticmethod
+    def _measurement_schedulable(measurement: dict[str, Any]) -> bool:
+        if not measurement or measurement.get("free_memory_mib") is None:
+            return False
+        explicit = measurement.get("schedulable")
+        if explicit is not None:
+            return bool(explicit)
+        health = str(measurement.get("health_state") or "").strip().lower()
+        if health and health != "healthy":
+            return False
+        return str(measurement.get("telemetry_confidence") or "").lower() == "verified"
 
     def _runtime_conflicts(
         self,
@@ -848,12 +1001,13 @@ class ResourceBroker:
             return
         baseline = observation["baseline"]
         peak = observation["peak"]
+        vram_delta = max(0, int(peak.get("vram_mib") or 0) - int(baseline.get("vram_mib") or 0))
         ram_delta = max(0, int(peak.get("ram_mib") or 0) - int(baseline.get("ram_mib") or 0))
         measurement = MeasurementCreate(
             source="production",
             shape=request["shape"],
             baseline=baseline,
-            peak={"vram_mib": int(peak.get("vram_mib") or 0), "ram_mib": ram_delta},
+            peak={"vram_mib": vram_delta, "ram_mib": ram_delta},
             release=self._sample_values(self.telemetry.snapshot(), observation["devices"]),
             latency_seconds=max(0.0, time.monotonic() - float(observation["started_monotonic"])),
             outcome="success" if outcome == "completed" else ("canceled" if outcome == "canceled" else "failed"),
@@ -907,7 +1061,8 @@ class ResourceBroker:
         return self.store.upsert_runtime(payload)
 
     def runtime_pin(self, runtime_id: str, pinned: bool) -> dict[str, Any]:
-        return self.store.update_runtime(runtime_id, pinned=pinned)
+        with self._schedule_lock:
+            return self.store.update_runtime(runtime_id, pinned=pinned)
 
     def summary(self) -> dict[str, Any]:
         pending = self.store.list_requests(states=["SUBMITTED", "PLANNING", "WAITING", "DRAINING", "PREPARING"])

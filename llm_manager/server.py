@@ -78,6 +78,8 @@ try:
     from .providers.openrouter import OpenRouterProviderAdapter
     from .resources import ResourceBroker
     from .resources.api import build_resource_router
+    from .resources.broker import ResourceManagerDisabled
+    from .resources.schemas import HeartbeatRequest, LeaseAction, ResourceRequestCreate, WorkloadRef
     from .router.contracts import (
         RouterChatRequest,
         RouterChatResponse,
@@ -90,6 +92,9 @@ try:
         RouterEmbedResponse,
         RouterModelPreferences,
         RouterProviderPreferences,
+        RouterResearchRequest,
+        RouterResearchResponse,
+        RouterResearchSource,
         RouterUsage,
     )
     from .runtime_store import SQLiteRuntimeStore
@@ -133,6 +138,8 @@ except ImportError:  # Support direct execution via `python llm_manager/server.p
     from providers.openrouter import OpenRouterProviderAdapter
     from resources import ResourceBroker
     from resources.api import build_resource_router
+    from resources.broker import ResourceManagerDisabled
+    from resources.schemas import HeartbeatRequest, LeaseAction, ResourceRequestCreate, WorkloadRef
     from router.contracts import (
         RouterChatRequest,
         RouterChatResponse,
@@ -145,6 +152,9 @@ except ImportError:  # Support direct execution via `python llm_manager/server.p
         RouterEmbedResponse,
         RouterModelPreferences,
         RouterProviderPreferences,
+        RouterResearchRequest,
+        RouterResearchResponse,
+        RouterResearchSource,
         RouterUsage,
     )
     from runtime_store import SQLiteRuntimeStore
@@ -4059,14 +4069,15 @@ def _enforce_budget_guardrail(
 
 def _request_capability_requirements(req) -> dict:
     task_type = _normalize_task_type(getattr(req, "task_type", "chat"))
+    hosted_research = str(getattr(req, "task_type", "") or "").strip().lower() == "research"
     requirements = {
         "task": {
             "chat": "chat",
             "completion": "completions",
             "embed": "embeddings",
         }.get(task_type, "chat"),
-        "tools": bool(getattr(req, "tools", None)),
-        "structured_outputs": bool(getattr(req, "json_schema", None)),
+        "tools": hosted_research or bool(getattr(req, "tools", None)),
+        "structured_outputs": hosted_research or bool(getattr(req, "json_schema", None)),
         "reasoning": False,
         "vision": False,
     }
@@ -4539,6 +4550,97 @@ def _build_chat_payload(req: RouterChatRequest, selected_model: str, provider: s
     return payload
 
 
+def _build_research_payload(req: RouterResearchRequest, selected_model: str) -> dict:
+    schema = req.provider_json_schema()
+    input_value = req.input if isinstance(req.input, str) else json.dumps(
+        req.input,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return {
+        "model": selected_model,
+        "instructions": req.instructions,
+        "input": input_value,
+        "tools": [{
+            "type": "web_search",
+            "external_web_access": req.web_search.external_web_access,
+        }],
+        "tool_choice": req.web_search.tool_choice,
+        "text": {
+            "format": {
+                "type": "json_schema",
+                "name": schema["name"],
+                "strict": schema["strict"],
+                "schema": schema["schema"],
+            }
+        },
+        "include": ["web_search_call.action.sources"],
+        "max_output_tokens": req.max_output_tokens,
+        "store": False,
+    }
+
+
+def _dispatch_provider_responses(provider: str, env: dict, payload: dict) -> dict:
+    if provider != "openai":
+        raise RuntimeError("Hosted web research currently requires the OpenAI provider")
+    return OpenAIProviderAdapter().responses({
+        "base": env.get("OPENAI_API_BASE", "https://api.openai.com/v1"),
+        "api_key": env.get("OPENAI_API_KEY", ""),
+        "payload": payload,
+        "timeout": 180,
+    })
+
+
+def _extract_research_result(raw: dict) -> tuple[object, list[dict]]:
+    text_parts: list[str] = []
+    source_rows: list[dict] = []
+
+    def add_source(value) -> None:
+        if not isinstance(value, dict):
+            return
+        url = str(value.get("url") or "").strip()
+        if not url.startswith(("http://", "https://")):
+            return
+        source_rows.append({
+            "url": url,
+            "title": str(value.get("title") or "").strip() or None,
+            "source_type": str(value.get("type") or "web"),
+        })
+
+    top_text = raw.get("output_text")
+    if isinstance(top_text, str) and top_text.strip():
+        text_parts.append(top_text)
+    for item in raw.get("output", []) if isinstance(raw.get("output"), list) else []:
+        if not isinstance(item, dict):
+            continue
+        action = item.get("action") if isinstance(item.get("action"), dict) else {}
+        for source in action.get("sources", []) if isinstance(action.get("sources"), list) else []:
+            add_source(source)
+        for content in item.get("content", []) if isinstance(item.get("content"), list) else []:
+            if not isinstance(content, dict):
+                continue
+            if content.get("type") == "output_text" and isinstance(content.get("text"), str):
+                text_parts.append(content["text"])
+            for annotation in content.get("annotations", []) if isinstance(content.get("annotations"), list) else []:
+                add_source(annotation)
+    text_value = "\n".join(part for part in text_parts if part.strip()).strip()
+    if not text_value:
+        raise RuntimeError("OpenAI Responses returned no structured output text")
+    try:
+        parsed = json.loads(text_value)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("OpenAI Responses returned invalid structured JSON") from exc
+    deduped: list[dict] = []
+    seen: set[str] = set()
+    for source in source_rows:
+        if source["url"] in seen:
+            continue
+        seen.add(source["url"])
+        deduped.append(source)
+    return parsed, deduped
+
+
 def _build_completion_payload(req: RouterCompletionRequest, selected_model: str, provider: str) -> dict:
     payload = {
         "model": selected_model,
@@ -4713,6 +4815,14 @@ def _known_local_lane_error(
     )
     if bool(availability.get("available", False)):
         return None
+    # A stopped local chat lane is startable through the resource broker. The
+    # router must not reject it before the broker can place it on a healthy GPU.
+    if fallback_mode == "chat":
+        try:
+            if _resource_broker().is_enabled():
+                return None
+        except Exception:
+            pass
     return {
         "type": "local_lane_unavailable",
         "message": availability.get("detail") or "local lane is unavailable",
@@ -4723,16 +4833,153 @@ def _known_local_lane_error(
     }
 
 
+def _resource_request_metadata(payload: dict) -> tuple[str, dict]:
+    metadata = payload.get("_router_metadata") if isinstance(payload.get("_router_metadata"), dict) else {}
+    operation_id = str(metadata.get("operation_id") or metadata.get("request_id") or uuid.uuid4().hex)
+    safe_operation = "".join(char for char in operation_id if char.isalnum() or char in "._-")[:180]
+    if not safe_operation:
+        safe_operation = uuid.uuid4().hex
+    source = {"kind": "router-chat", "id": safe_operation}
+    project_id = str(metadata.get("project_id") or "").strip()
+    if project_id:
+        source["project_id"] = project_id[:256]
+    return f"router-chat-{safe_operation}-{uuid.uuid4().hex[:10]}", source
+
+
+def _dispatch_managed_local_chat(
+    env: dict,
+    payload: dict,
+    *,
+    provider_models: dict | None,
+) -> dict:
+    acquire_started = time.monotonic()
+    manager = _resource_broker()
+    if not manager.is_enabled():
+        raise ResourceManagerDisabled("resource manager is disabled")
+    endpoint = _local_endpoint_for_model(
+        str(payload.get("model", "") or ""),
+        env,
+        provider_models=provider_models,
+        fallback_mode="chat",
+    )
+    active_model = str(endpoint.get("active_model") or payload.get("model") or "").strip()
+    client_request_id, source_job = _resource_request_metadata(payload)
+    context_tokens = max(1, int(payload.get("max_tokens") or 4096))
+    request = manager.create_request(
+        ResourceRequestCreate(
+            client_id="llm-manager-router",
+            client_request_id=client_request_id,
+            source_job=source_job,
+            workload=WorkloadRef(id="llm.chat", revision=1),
+            shape={
+                "model": active_model,
+                "context_tokens": context_tokens,
+                "concurrency": 1,
+                "backend": str(endpoint.get("backend") or ""),
+            },
+            priority_class="text-interactive",
+        )
+    )
+    wait_seconds = max(5.0, min(900.0, float(os.getenv("LLM_ROUTER_RESOURCE_WAIT_SECONDS", "240"))))
+    deadline = time.monotonic() + wait_seconds
+    while request.get("state") in {"SUBMITTED", "PLANNING", "WAITING", "DRAINING", "PREPARING"}:
+        if time.monotonic() >= deadline:
+            manager.cancel(str(request["request_id"]), actor="router-timeout")
+            reason = request.get("reason") or {}
+            raise RuntimeError(
+                f"resource wait timed out after {wait_seconds:g}s: "
+                f"{reason.get('code') or request.get('state')}: {reason.get('message') or 'local chat runtime unavailable'}"
+            )
+        time.sleep(1)
+        request = manager.schedule_request(str(request["request_id"]))
+    allocation = request.get("allocation") or {}
+    if request.get("state") != "READY" or not allocation:
+        reason = request.get("reason") or {}
+        raise RuntimeError(
+            f"local chat resource request {request.get('state')}: "
+            f"{reason.get('code') or 'RESOURCE_NOT_READY'}: {reason.get('message') or 'no allocation'}"
+        )
+    fencing_token = int(allocation["fencing_token"])
+    request_id = str(request["request_id"])
+    stop_heartbeat = threading.Event()
+    heartbeat_interval = max(5.0, float(manager.registry.policy.get("lease_ttl_seconds") or 60) / 3.0)
+
+    def heartbeat() -> None:
+        while not stop_heartbeat.wait(heartbeat_interval):
+            try:
+                manager.heartbeat(
+                    request_id,
+                    HeartbeatRequest(fencing_token=fencing_token, details={"phase": "llm_dispatch"}),
+                )
+            except Exception:
+                return
+
+    heartbeat_thread = threading.Thread(target=heartbeat, daemon=True, name=f"resource-heartbeat-{request_id}")
+    heartbeat_thread.start()
+    started = time.monotonic()
+    try:
+        selected_endpoint = {**endpoint, "base": str(allocation.get("endpoint") or endpoint["base"])}
+        outbound = dict(payload)
+        outbound.pop("_router_metadata", None)
+        raw = LocalProviderAdapter().chat(
+            {
+                "base": selected_endpoint["base"],
+                "payload": _local_serving_payload(outbound, selected_endpoint),
+                "timeout": max(45, int(os.getenv("LLM_ROUTER_LOCAL_TIMEOUT_SECONDS", "180"))),
+            }
+        )
+        manager.finish(
+            request_id,
+            LeaseAction(
+                fencing_token=fencing_token,
+                details={"elapsed_seconds": round(time.monotonic() - started, 3), "outcome": "success"},
+            ),
+            "completed",
+        )
+    except Exception as exc:
+        try:
+            manager.finish(
+                request_id,
+                LeaseAction(
+                    fencing_token=fencing_token,
+                    details={"elapsed_seconds": round(time.monotonic() - started, 3), "error": str(exc)[:500]},
+                ),
+                "failed",
+            )
+        except Exception:
+            pass
+        raise
+    finally:
+        stop_heartbeat.set()
+        heartbeat_thread.join(timeout=1)
+    if isinstance(raw, dict):
+        raw["__resource_routing__"] = {
+            "request_id": request_id,
+            "runtime_instance_id": allocation.get("runtime_instance_id"),
+            "devices": allocation.get("devices") or [],
+            "endpoint": allocation.get("endpoint"),
+            "wait_and_dispatch_seconds": round(time.monotonic() - acquire_started, 3),
+        }
+    return raw
+
+
 def _dispatch_provider_chat(provider: str, env: dict, payload: dict, provider_models: dict | None = None) -> dict:
     if provider == "local":
-        adapter = LocalProviderAdapter()
-        local_endpoint = _local_endpoint_for_model(
-            str(payload.get("model", "") or ""),
-            env,
-            provider_models=provider_models,
-            fallback_mode="chat",
-        )
-        return adapter.chat({"base": local_endpoint["base"], "payload": _local_serving_payload(payload, local_endpoint)})
+        try:
+            return _dispatch_managed_local_chat(env, payload, provider_models=provider_models)
+        except ResourceManagerDisabled:
+            adapter = LocalProviderAdapter()
+            local_endpoint = _local_endpoint_for_model(
+                str(payload.get("model", "") or ""),
+                env,
+                provider_models=provider_models,
+                fallback_mode="chat",
+            )
+            outbound = dict(payload)
+            outbound.pop("_router_metadata", None)
+            return adapter.chat(
+                {"base": local_endpoint["base"], "payload": _local_serving_payload(outbound, local_endpoint)}
+            )
     if provider == "openrouter":
         adapter = OpenRouterProviderAdapter()
         return adapter.chat({
@@ -12180,6 +12427,11 @@ def router_chat(req: RouterChatRequest):
                 break
             continue
         payload = _build_chat_payload(req, model_id, provider)
+        if provider == "local":
+            payload["_router_metadata"] = {
+                **(req.metadata if isinstance(req.metadata, dict) else {}),
+                "project_id": _resolve_project_id(req),
+            }
         try:
             raw = _dispatch_provider_chat(provider, env, payload, provider_models=provider_models)
             selected_provider = provider
@@ -12279,6 +12531,7 @@ def router_chat(req: RouterChatRequest):
             "request_id": failure_decision.get("request_id"),
         })
 
+    resource_routing = raw.pop("__resource_routing__", None) if isinstance(raw, dict) else None
     usage_raw = raw.get("usage") if isinstance(raw, dict) and isinstance(raw.get("usage"), dict) else {}
     usage = RouterUsage(
         prompt_tokens=int(usage_raw.get("prompt_tokens", 0) or 0),
@@ -12347,6 +12600,8 @@ def router_chat(req: RouterChatRequest):
         "usage": usage.model_dump(),
         "metadata": req.metadata,
     }
+    if isinstance(resource_routing, dict):
+        decision["resource"] = resource_routing
 
     est_cost = _estimate_request_cost_usd(
         provider_models,
@@ -12374,6 +12629,161 @@ def router_chat(req: RouterChatRequest):
         provider=selected_provider,
         strategy=strategy,
         choices=normalized_choices,
+        usage=usage,
+        routing=decision,
+    )
+
+
+@app.post("/router/research", response_model=RouterResearchResponse)
+def router_research(req: RouterResearchRequest):
+    """Run strict, source-returning web research through OpenAI Responses."""
+    if req.provider_preferences.paid_allowed is False:
+        raise HTTPException(422, "hosted web research requires a paid provider")
+    preferred_provider = str(req.provider_preferences.preferred_provider or "openai").strip().lower()
+    if preferred_provider not in {"", "openai"}:
+        raise HTTPException(422, "hosted web research currently supports only OpenAI")
+    schema = req.provider_json_schema()["schema"]
+    try:
+        Draft202012Validator.check_schema(schema)
+    except JSONSchemaError as exc:
+        raise HTTPException(422, {"message": "invalid research JSON schema", "error": str(exc)}) from None
+
+    env = read_env()
+    provider_models = read_provider_models()
+    policies = read_provider_policies()
+    try:
+        provider, model_id = _pick_catalog_model(
+            "openai",
+            provider_models,
+            req,
+            policies=policies,
+        )
+    except HTTPException:
+        raise
+    if provider != "openai":
+        raise HTTPException(422, "hosted web research requires an enabled OpenAI model")
+    _enforce_budget_guardrail(
+        policies,
+        provider,
+        "openai",
+        model_id,
+        provider_models,
+        req.max_output_tokens,
+    )
+
+    request_id = uuid.uuid4().hex[:12]
+    payload = _build_research_payload(req, model_id)
+    attempt_trace: list[dict] = []
+    try:
+        raw = _dispatch_provider_responses(provider, env, payload)
+        output, sources = _extract_research_result(raw)
+        _mark_provider_success(provider, model_id)
+        _append_route_attempt(
+            attempt_trace,
+            lane="openai",
+            provider=provider,
+            model=model_id,
+            result="selected",
+            reason_code="hosted_web_search_selected",
+            fallback_action="selected",
+        )
+    except Exception as exc:
+        normalized = _normalize_provider_error(provider, exc)
+        _mark_provider_failure(provider, model_id, normalized)
+        _append_route_attempt(
+            attempt_trace,
+            lane="openai",
+            provider=provider,
+            model=model_id,
+            result="error",
+            reason_code=_dispatch_reason_code(normalized),
+            error=normalized,
+            fallback_action="break_fallback_disabled",
+        )
+        failure = {
+            "request_id": request_id,
+            "ts": datetime.utcnow().isoformat() + "Z",
+            "task_type": "research",
+            "project_id": _resolve_project_id(req),
+            "strategy": "strict_provider",
+            "candidate_chain": ["openai"],
+            "selected_lane": None,
+            "selected_provider": None,
+            "selected_model": None,
+            "outcome": "error",
+            "attempt_errors": [{"lane": "openai", "provider": provider, "model": model_id, "error": normalized}],
+            "attempt_trace": attempt_trace,
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            "metadata": req.metadata,
+        }
+        _append_router_decision(failure, policies=policies)
+        raise HTTPException(502, {
+            "message": "Hosted web research failed",
+            "error": normalized,
+            "request_id": request_id,
+        }) from None
+
+    usage_raw = raw.get("usage") if isinstance(raw, dict) and isinstance(raw.get("usage"), dict) else {}
+    usage = RouterUsage(
+        prompt_tokens=int(usage_raw.get("input_tokens", usage_raw.get("prompt_tokens", 0)) or 0),
+        completion_tokens=int(usage_raw.get("output_tokens", usage_raw.get("completion_tokens", 0)) or 0),
+        total_tokens=int(usage_raw.get("total_tokens", 0) or 0),
+    )
+    decision = {
+        "request_id": request_id,
+        "ts": datetime.utcnow().isoformat() + "Z",
+        "task_type": "research",
+        "project_id": _resolve_project_id(req),
+        "strategy": "strict_provider",
+        "strategy_source": "research_endpoint",
+        "policy_context": {
+            "hosted_tool": "web_search",
+            "external_web_access": req.web_search.external_web_access,
+            "tool_choice": req.web_search.tool_choice,
+            "service_tier": req.provider_preferences.service_tier,
+        },
+        "candidate_chain": ["openai"],
+        "selected_lane": "openai",
+        "selected_provider": provider,
+        "selected_model": model_id,
+        "selected_backend": provider,
+        "selected_active_local_model": None,
+        "outcome": "ok",
+        "attempt_errors": [],
+        "attempt_trace": attempt_trace,
+        "fallback_summary": {
+            "degraded": False,
+            "fallback_used": False,
+            "service_state": "remote_hosted_research",
+        },
+        "usage": usage.model_dump(),
+        "metadata": req.metadata,
+        "source_count": len(sources),
+    }
+    est_cost = _estimate_request_cost_usd(
+        provider_models,
+        provider,
+        model_id,
+        usage.prompt_tokens,
+        usage.completion_tokens,
+    )
+    decision["estimated_cost_usd"] = est_cost
+    _record_spend(
+        provider=provider,
+        lane="openai",
+        model=model_id,
+        amount_usd=float(est_cost or 0.0),
+        request_id=request_id,
+        strategy="strict_provider",
+        policies=policies,
+    )
+    _append_router_decision(decision, policies=policies)
+    return RouterResearchResponse(
+        id=str(raw.get("id") or f"router-{request_id}"),
+        created=int(raw.get("created_at") or time.time()),
+        model=str(raw.get("model") or model_id),
+        output=output,
+        sources=[RouterResearchSource.model_validate(source) for source in sources],
         usage=usage,
         routing=decision,
     )

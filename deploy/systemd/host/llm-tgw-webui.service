@@ -11,13 +11,14 @@ User=nova
 WorkingDirectory=/srv/2bananas/engines/text-generation-webui
 Environment=HF_HUB_DISABLE_TELEMETRY=1
 Environment=GRADIO_ANALYTICS_ENABLED=False
-Environment=CUDA_VISIBLE_DEVICES=1
+Environment=CUDA_VISIBLE_DEVICES=GPU-42ee5899-44e5-769d-2967-c5221a71433f
 Environment=TGW_WEBUI_ENABLED=1
 Environment=TGW_WEBUI_BIND_HOST=0.0.0.0
 Environment=LLM_MANAGER_HOME=/srv/2bananas/projects/llm-manager
+ExecStartPre=/usr/bin/timeout 20s /srv/2bananas/engines/text-generation-webui/venv/bin/python /srv/2bananas/projects/llm-manager/run/cuda_preflight.py
 ExecStart=/srv/2bananas/engines/text-generation-webui/venv/bin/python /srv/2bananas/projects/llm-manager/run/launch_tgw.py --api-port 8510 --model small_active_model --max-seq-len 8192 --listen-host 127.0.0.1
 Restart=on-failure
-RestartPreventExitStatus=78
+RestartPreventExitStatus=75 78 124
 RestartSec=10
 TimeoutStartSec=180
 TimeoutStopSec=45

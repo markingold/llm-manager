@@ -19,6 +19,10 @@ class ProviderAdapter(ABC):
     def embeddings(self, request: dict[str, Any]) -> dict[str, Any]:
         raise NotImplementedError
 
+    def responses(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Optional provider-native Responses API surface."""
+        raise NotImplementedError(f"{self.name()} does not support provider responses")
+
     def normalize_error(self, error: Exception) -> dict[str, Any]:
         return {
             "type": "provider_error",

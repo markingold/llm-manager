@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+import llm_manager.runtime_store as runtime_store_module
 from llm_manager import server
 from llm_manager.config_migrations import migrate_provider_models, migrate_provider_policies
 from llm_manager.runtime_store import RUNTIME_SCHEMA_VERSION, SQLiteRuntimeStore
@@ -37,6 +38,50 @@ def test_sqlite_store_rejects_newer_runtime_schema(tmp_path: Path):
         connection.execute("INSERT INTO schema_migrations VALUES (999, 'future')")
     with pytest.raises(RuntimeError, match="newer than supported"):
         SQLiteRuntimeStore(database).schema_version()
+
+
+def test_schema_v8_normalizes_production_vram_and_ignores_stale_peaks(tmp_path: Path, monkeypatch):
+    database = tmp_path / "runtime.db"
+    monkeypatch.setattr(runtime_store_module, "RUNTIME_SCHEMA_VERSION", 6)
+    old_store = runtime_store_module.SQLiteRuntimeStore(database)
+    assert old_store.schema_version() == 6
+    with old_store.connect() as connection, connection:
+        connection.execute(
+            "INSERT INTO resource_profiles("
+            "profile_id,workload_id,workload_revision,runtime_id,model_identity,shape_key,shape_json,"
+            "device_count,exclusive_gpu,vram_peak_mib,ram_peak_mib,created_at,updated_at"
+            ") VALUES ('profile','creative.comfy.image',1,'creative-comfy','model','shape','{}',"
+            "1,1,23858,0,'before','before')"
+        )
+        connection.execute(
+            "INSERT INTO resource_profile_measurements("
+            "measurement_id,profile_id,source,shape_json,baseline_json,peak_json,steady_json,release_json,"
+            "outcome,telemetry_confidence,recorded_at"
+            ") VALUES ('measurement','profile','production','{}','{\"vram_mib\":842}',"
+            "'{\"vram_mib\":23858}','{}','{}','success','verified','before')"
+        )
+        connection.execute(
+            "INSERT INTO resource_profile_measurements("
+            "measurement_id,profile_id,source,shape_json,baseline_json,peak_json,steady_json,release_json,"
+            "outcome,telemetry_confidence,recorded_at"
+            ") VALUES ('stale-measurement','profile','production','{}','{\"vram_mib\":0}',"
+            "'{\"vram_mib\":24500}','{}','{}','success','stale','before')"
+        )
+
+    monkeypatch.setattr(runtime_store_module, "RUNTIME_SCHEMA_VERSION", 8)
+    migrated = runtime_store_module.SQLiteRuntimeStore(database)
+
+    assert migrated.schema_version() == 8
+    with migrated.connect() as connection:
+        profile = connection.execute(
+            "SELECT vram_peak_mib,sample_count FROM resource_profiles WHERE profile_id='profile'"
+        ).fetchone()
+        measurement = connection.execute(
+            "SELECT peak_json FROM resource_profile_measurements WHERE measurement_id='measurement'"
+        ).fetchone()
+    assert profile["vram_peak_mib"] == 23040
+    assert profile["sample_count"] == 1
+    assert json.loads(measurement["peak_json"])["vram_mib"] == 23016
 
 
 def test_configuration_migrations_add_schema_capabilities_and_embed_policy():

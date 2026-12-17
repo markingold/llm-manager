@@ -239,6 +239,7 @@ def main():
         runtime_env.get("TGW_WEBUI_BIND_HOST", runtime_env.get("TGW_CHAT_WEBUI_BIND_HOST"))
         or args.listen_host
     ).strip() or args.listen_host
+    tgw_webui_subpath = str(runtime_env.get("TGW_WEBUI_SUBPATH") or "").strip()
     # A public WebUI setting must never leak into API-only engine slots.  The
     # slot unit's --listen-host is authoritative unless WebUI mode is explicit.
     effective_listen_host = tgw_webui_bind_host if tgw_webui_enabled else args.listen_host
@@ -314,6 +315,10 @@ def main():
 
     if tgw_webui_enabled:
         cmd += ["--listen-port", str(tgw_webui_port)]
+        if tgw_webui_subpath:
+            if not tgw_webui_subpath.startswith("/") or tgw_webui_subpath.endswith("/"):
+                raise SystemExit("[launch-tgw] TGW_WEBUI_SUBPATH must start with '/' and omit the trailing slash")
+            cmd += ["--subpath", tgw_webui_subpath]
     else:
         cmd += ["--nowebui"]
 

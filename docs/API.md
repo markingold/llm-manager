@@ -152,6 +152,7 @@ All paths in this section use the `/resources` prefix.
 | GET/POST | `/resources/runtimes` | runtime instances |
 | POST | `/resources/runtimes/{id}/pin` | protect runtime from automation |
 | POST | `/resources/runtimes/{id}/unpin` | remove pin |
+| POST | `/resources/runtimes/{id}/unload` | unload an idle managed runtime; rejects disabled manager, pinned/busy runtimes, and active or quarantined allocations |
 | POST | `/resources/devices/{id}/state` | administrative device state |
 
 Control example:
@@ -170,6 +171,7 @@ Control example:
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/router/chat` | normalized chat route |
+| POST | `/router/research` | strict OpenAI hosted web research with source URLs |
 | POST | `/router/completions` | normalized completions route |
 | POST | `/router/embed` | normalized embedding route |
 | POST | `/router/route-test` | resolve chain without provider inference |

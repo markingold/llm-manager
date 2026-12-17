@@ -1,7 +1,7 @@
 <!--
 id: LLM-MANAGER-EXTERNAL-INTEGRATION
-version: 1.2
-last_updated: 2026-05-14
+version: 1.3
+last_updated: 2026-08-25
 title: External Integration Guide
 purpose:
   Show other projects how to call routed inference and submit evaluation suites to llm-manager.
@@ -113,6 +113,50 @@ curl -X POST http://localhost:8101/router/embed \
   -H 'Content-Type: application/json' \
   -d '{"input":"hello world"}' | python3 -m json.tool
 ```
+
+### Hosted web research
+
+`POST /router/research` is intentionally narrower than chat. It selects an
+enabled, tool-capable OpenAI GPT model, calls the provider Responses API with
+hosted `web_search`, enforces strict JSON Schema output, returns consulted
+source URLs, and records normal budget/routing audit metadata. It does not fall
+back to a local or OpenRouter model because that would change web-access
+semantics.
+
+```bash
+curl -X POST http://localhost:8101/router/research \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "task_type": "research",
+    "project_id": "example-client",
+    "instructions": "Find the current official page and return factual evidence only.",
+    "input": {"place": "Example restaurant"},
+    "json_schema": {
+      "name": "official_page",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {"url": {"type": "string"}},
+        "required": ["url"]
+      }
+    },
+    "web_search": {"external_web_access": true, "tool_choice": "required"},
+    "provider_preferences": {
+      "strategy": "strict_provider",
+      "service_tier": "high",
+      "preferred_provider": "openai",
+      "paid_allowed": true,
+      "allow_fallbacks": false
+    },
+    "metadata": {"project": "example-client", "use_case": "official-page"}
+  }' | python3 -m json.tool
+```
+
+The response's `output` is the parsed schema object. `sources` contains the
+deduplicated web URLs and titles reported by the provider. The manager sends
+`store=false`, makes one provider request, and reports a sanitized 502 with a
+request ID if the provider outcome cannot be used.
 
 ## 2) Submit evaluation suites
 

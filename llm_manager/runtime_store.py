@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-RUNTIME_SCHEMA_VERSION = 6
+RUNTIME_SCHEMA_VERSION = 8
 
 
 def _utc_now() -> str:
@@ -197,6 +197,39 @@ class SQLiteRuntimeStore:
                 "CREATE INDEX IF NOT EXISTS component_jobs_target_idx ON component_jobs(job_kind, target_id, created_at)",
                 "CREATE UNIQUE INDEX IF NOT EXISTS component_jobs_one_active_target_idx ON component_jobs(job_kind, target_id) "
                 "WHERE status IN ('queued','running','cancelling')",
+            ),
+            7: (
+                # Production observations before schema 7 stored total device
+                # VRAM in peak_json, even though the scheduler needs the
+                # workload's incremental use above its baseline. Normalize the
+                # durable samples first, then rebuild conservative profile
+                # peaks with the original safe default as a floor.
+                "UPDATE resource_profile_measurements SET peak_json=json_set("
+                "peak_json,'$.vram_mib',MAX(0,"
+                "COALESCE(CAST(json_extract(peak_json,'$.vram_mib') AS INTEGER),0)-"
+                "COALESCE(CAST(json_extract(baseline_json,'$.vram_mib') AS INTEGER),0))) "
+                "WHERE source='production'",
+                "UPDATE resource_profiles SET vram_peak_mib=MAX(23040*device_count,COALESCE(("
+                "SELECT MAX(CAST(json_extract(m.peak_json,'$.vram_mib') AS INTEGER)) "
+                "FROM resource_profile_measurements m WHERE m.profile_id=resource_profiles.profile_id "
+                "AND m.outcome='success' AND m.telemetry_confidence='verified'),0)),updated_at=CURRENT_TIMESTAMP "
+                "WHERE confidence='conservative' AND EXISTS(SELECT 1 FROM resource_profile_measurements m "
+                "WHERE m.profile_id=resource_profiles.profile_id AND m.source='production')",
+            ),
+            8: (
+                # Schema 7 normalized the samples themselves. Rebuild profiles
+                # once more using only verified observations; stale snapshots
+                # must remain diagnostic records and never raise admission
+                # requirements.
+                "UPDATE resource_profiles SET vram_peak_mib=MAX(23040*device_count,COALESCE(("
+                "SELECT MAX(CAST(json_extract(m.peak_json,'$.vram_mib') AS INTEGER)) "
+                "FROM resource_profile_measurements m WHERE m.profile_id=resource_profiles.profile_id "
+                "AND m.outcome='success' AND m.telemetry_confidence='verified'),0)),"
+                "sample_count=COALESCE((SELECT COUNT(*) FROM resource_profile_measurements m "
+                "WHERE m.profile_id=resource_profiles.profile_id AND m.outcome='success' "
+                "AND m.telemetry_confidence='verified'),0),updated_at=CURRENT_TIMESTAMP "
+                "WHERE confidence='conservative' AND EXISTS(SELECT 1 FROM resource_profile_measurements m "
+                "WHERE m.profile_id=resource_profiles.profile_id AND m.source='production')",
             ),
         }
         connection.execute("BEGIN IMMEDIATE")

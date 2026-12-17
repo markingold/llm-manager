@@ -20,11 +20,12 @@ def main() -> None:
     project_root = pathlib.Path(__file__).resolve().parent.parent
     backend = str(os.getenv("LLM_DUAL_BACKEND") or "llamacpp").strip().lower()
     model = required("LLM_DUAL_MODEL")
-    port = str(os.getenv("LLM_DUAL_PORT") or "8510").strip()
+    port = str(os.getenv("LLM_DUAL_PORT") or "8520").strip()
     context = str(os.getenv("LLM_DUAL_MAX_SEQ_LEN") or "32768").strip()
     cuda_devices = str(os.getenv("LLM_DUAL_CUDA_VISIBLE_DEVICES") or "0,1").strip()
-    if cuda_devices != "0,1":
-        print("[launch-dual-runtime] physical device mapping must be exactly 0,1", file=sys.stderr)
+    visible = [value.strip() for value in cuda_devices.split(",") if value.strip()]
+    if len(visible) != 2 or len(set(visible)) != 2:
+        print("[launch-dual-runtime] physical device mapping must contain exactly two unique GPUs", file=sys.stderr)
         raise SystemExit(78)
 
     if backend == "llamacpp":

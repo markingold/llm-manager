@@ -1,5 +1,5 @@
-import { api } from "../api.js?v=20260823_1";
-import { $, setStatus } from "../ui-core.js?v=20260823_1";
+import { api } from "../api.js?v=20260904_1";
+import { $, setStatus } from "../ui-core.js?v=20260904_1";
 
 const RESOURCE_POLL_INTERVAL_MS = 5000;
 const RESOURCE_HISTORY_LIMIT = 60;
@@ -9,6 +9,8 @@ const gpuHistory = new Map();
 let resourcePollTimer = null;
 let resourcePollEpoch = 0;
 let resourceControlVersion = null;
+const unloadingRuntimes = new Set();
+let latestTopology = null;
 
 function textCell(value) {
   const cell = document.createElement("td");
@@ -194,11 +196,69 @@ function renderDevices(topology) {
     card.appendChild(pill(`used: ${telemetry.used_memory_mib ?? "?"} MiB`));
     card.appendChild(pill(`free: ${telemetry.free_memory_mib ?? "?"} MiB`));
     card.appendChild(pill(`reserved: ${allocation.reserved_memory_mib || 0} MiB`, allocation.exclusive ? "warn" : ""));
+    const processes = device.processes || [];
+    const tableWrap = document.createElement("div");
+    tableWrap.className = "table-wrap";
+    const table = document.createElement("table");
+    const caption = document.createElement("caption");
+    caption.textContent = "GPU compute processes";
+    const head = document.createElement("thead");
+    const headings = document.createElement("tr");
+    for (const label of ["Process / model", "PID", "VRAM", "Action"]) {
+      const th = document.createElement("th");
+      th.textContent = label;
+      th.scope = "col";
+      headings.appendChild(th);
+    }
+    head.appendChild(headings);
+    const body = document.createElement("tbody");
+    const byId = new Map((topology.runtimes || []).map((runtime) => [runtime.runtime_id, runtime]));
+    for (const process of [...processes].sort((a, b) => (b.used_memory_mib ?? -1) - (a.used_memory_mib ?? -1))) {
+      const tr = document.createElement("tr");
+      const identity = textCell(process.model_identity || process.process_name || "Unknown process");
+      const details = document.createElement("div");
+      details.className = "muted mono";
+      details.textContent = [process.model_identity ? process.process_name : null, process.unit_name].filter(Boolean).join(" · ");
+      identity.appendChild(details);
+      tr.append(identity, textCell(process.pid), textCell(process.used_memory_mib == null ? "Unavailable" : `${process.used_memory_mib} MiB`));
+      const runtime = byId.get(process.runtime_id);
+      const action = textCell("");
+      if (runtime) action.appendChild(unloadControl(runtime));
+      else {
+        action.textContent = "Not managed";
+        action.className = "muted";
+        action.title = "This process is not associated with a registered runtime. Use its owning app to release GPU memory.";
+      }
+      tr.appendChild(action);
+      body.appendChild(tr);
+    }
+    table.append(caption, head, body);
+    tableWrap.appendChild(table);
+    if (processes.length) card.appendChild(tableWrap);
+    const note = document.createElement("p");
+    note.className = "muted";
+    const processStatus = telemetry.process_telemetry_status || "unavailable";
+    if (processStatus === "stale") {
+      note.textContent = "Process list is stale; waiting for fresh GPU telemetry.";
+    } else if (processStatus === "unavailable") {
+      note.textContent = "GPU process reporting is unavailable. Registered runtimes are listed below.";
+      note.title = telemetry.process_telemetry_error || "";
+    } else if (processStatus === "partial") {
+      note.textContent = "The driver reports these processes but does not expose their individual VRAM usage (common on WSL). Per-GPU process placement may also be approximate.";
+    } else {
+      const accounted = processes.reduce((sum, process) => sum + (numberOrNull(process.used_memory_mib) || 0), 0);
+      const used = numberOrNull(telemetry.used_memory_mib);
+      note.textContent = processes.length ? `${accounted} MiB reported for compute processes.` : "No GPU compute processes reported.";
+      if (used != null) note.textContent += ` ${Math.max(0, used - accounted)} MiB is not attributed to compute processes (display, driver, or other use).`;
+    }
+    card.appendChild(note);
     const runtimes = document.createElement("div");
     runtimes.className = "muted mono";
     runtimes.style.marginTop = "10px";
-    runtimes.textContent = (device.runtimes || []).length
-      ? (device.runtimes || []).map((row) => `${row.runtime_id}: ${row.observed_state}${row.model_identity ? ` · ${row.model_identity}` : ""}`).join("\n")
+    runtimes.style.whiteSpace = "pre-line";
+    const residents = (device.runtimes || []).filter((row) => row.observed_state !== "stopped");
+    runtimes.textContent = residents.length
+      ? residents.map((row) => `${row.runtime_id}: ${row.observed_state}${row.model_identity ? ` · ${row.model_identity}` : ""}`).join("\n")
       : "No registered resident runtimes.";
     card.appendChild(runtimes);
     root.appendChild(card);
@@ -206,10 +266,12 @@ function renderDevices(topology) {
 }
 
 function applyTopology(topology, { recordHistory = false } = {}) {
+  latestTopology = topology;
   const host = topology.host_memory || {};
   $("resourceTelemetryPill").textContent = `telemetry: ${topology.telemetry_confidence || "unknown"}`;
   $("resourceHostMemory").textContent = `RAM available ${host.available_mib ?? "?"} MiB · swap used ${host.swap_used_mib ?? "?"} MiB`;
   renderDevices(topology);
+  renderRuntimes(topology.runtimes || []);
   if (recordHistory) recordGpuSamples(topology);
   renderGpuCharts(topology);
   if (recordHistory) {
@@ -245,16 +307,62 @@ function renderRuntimes(rows) {
     tr.appendChild(textCell(runtime.desired_state));
     tr.appendChild(textCell(runtime.in_flight));
     tr.appendChild(textCell(runtime.model_identity || ""));
+    const action = textCell("");
+    action.appendChild(unloadControl(runtime));
+    tr.appendChild(action);
     body.appendChild(tr);
   }
 }
 
+function unloadControl(runtime) {
+  const wrapper = document.createElement("div");
+  const button = document.createElement("button");
+  const pending = unloadingRuntimes.has(runtime.runtime_id);
+  button.type = "button";
+  button.textContent = pending ? "Unloading…" : "Unload";
+  button.disabled = pending || !runtime.can_unload;
+  button.title = runtime.unload_blocked_reason || `Release GPU memory used by ${runtime.runtime_id}`;
+  button.setAttribute("aria-label", `Unload ${runtime.runtime_id}`);
+  button.addEventListener("click", () => unloadRuntime(runtime));
+  wrapper.appendChild(button);
+  if (runtime.unload_blocked_reason) {
+    const reason = document.createElement("div");
+    reason.className = "muted";
+    reason.textContent = runtime.unload_blocked_reason;
+    wrapper.appendChild(reason);
+  }
+  return wrapper;
+}
+
+async function unloadRuntime(runtime) {
+  const id = runtime.runtime_id;
+  if (unloadingRuntimes.has(id) || !runtime.can_unload) return;
+  if (!window.confirm(`Unload ${runtime.model_identity || id} from ${id}? This may stop its service. A new request can load it again.`)) return;
+  unloadingRuntimes.add(id);
+  if (latestTopology) applyTopology(latestTopology);
+  setStatus(`Unloading ${id}…`, "info");
+  let failure = null;
+  try {
+    await api(`/resources/runtimes/${encodeURIComponent(id)}/unload`, { method: "POST" });
+  } catch (error) {
+    failure = error;
+  } finally {
+    unloadingRuntimes.delete(id);
+  }
+  try {
+    await refreshResources();
+    setStatus(failure ? `Unload failed: ${failure.message}` : `${id} unloaded.`, failure ? "bad" : "ok");
+  } catch (error) {
+    if (latestTopology) applyTopology(latestTopology);
+    setStatus(failure ? `Unload failed: ${failure.message}` : `Unloaded ${id}; refresh failed: ${error.message}`, "warn");
+  }
+}
+
 export async function refreshResources({ recordHistory = pollingAllowed() } = {}) {
-  const [status, topology, requests, runtimes] = await Promise.all([
+  const [status, topology, requests] = await Promise.all([
     api("/resources/status"),
     api("/resources/topology"),
     api("/resources/requests?limit=100"),
-    api("/resources/runtimes"),
   ]);
   applyResourceControl(status);
   $("resourceStatusPill").textContent = status.effective_automatic_lifecycle_enabled
@@ -266,7 +374,6 @@ export async function refreshResources({ recordHistory = pollingAllowed() } = {}
   $("resourceAllocationsPill").textContent = `allocations: ${status.active_allocations || 0}`;
   applyTopology(topology, { recordHistory });
   renderRequests(requests.requests || []);
-  renderRuntimes(runtimes.runtimes || []);
 }
 
 function applyResourceControl(control) {

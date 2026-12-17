@@ -172,6 +172,32 @@
           "flagship",
           "long_context"
         ]
+      },
+      {
+        "capabilities": [
+          "chat",
+          "completions",
+          "reasoning",
+          "structured_output"
+        ],
+        "enabled": true,
+        "id": "gpt-6.1-sol",
+        "input_cost_usd_per_1k": 0.002,
+        "label": "GPT-6.1 Sol ? explicit analysis",
+        "max_context": 1050000,
+        "notes": "GPT-6 Responses adapter; low reasoning, strict schema, no sampling overrides. Banana Pulse requests exact model with per-project caps.",
+        "output_cost_usd_per_1k": 0.01,
+        "priority": 1000,
+        "routing_tier": "high",
+        "supports_json_schema": true,
+        "supports_reasoning": true,
+        "supports_tools": false,
+        "supports_vision": false,
+        "tags": [
+          "high",
+          "gpt",
+          "banana-pulse"
+        ]
       }
     ]
   },
@@ -649,11 +675,11 @@
         "enabled": true,
         "family": "gpt",
         "id": "openai/gpt-5.6-luna",
-      "input_cost_usd_per_1k": 0.0005,
+        "input_cost_usd_per_1k": 0.0005,
         "label": "GPT-5.6 Luna via OpenRouter",
         "max_context": 1050000,
         "notes": "Cost-efficient OpenAI fallback and preliminary evaluation judge",
-      "output_cost_usd_per_1k": 0.003,
+        "output_cost_usd_per_1k": 0.003,
         "priority": 40,
         "routing_tier": "medium",
         "supports_json_schema": true,
@@ -799,11 +825,11 @@
         "enabled": true,
         "family": "gpt",
         "id": "openai/gpt-5.6-terra",
-      "input_cost_usd_per_1k": 0.00125,
+        "input_cost_usd_per_1k": 0.00125,
         "label": "GPT-5.6 Terra via OpenRouter",
         "max_context": 1050000,
         "notes": "Primary production evaluation judge and high-quality frontier lane",
-      "output_cost_usd_per_1k": 0.0075,
+        "output_cost_usd_per_1k": 0.0075,
         "priority": 50,
         "routing_tier": "high",
         "supports_json_schema": true,

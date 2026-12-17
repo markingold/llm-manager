@@ -122,6 +122,25 @@ def h3_request(client_request_id: str = "job-1") -> ResourceRequestCreate:
     )
 
 
+def a1111_request(client_request_id: str = "image-job-1") -> ResourceRequestCreate:
+    return ResourceRequestCreate(
+        client_id="creative-studio",
+        client_request_id=client_request_id,
+        source_job={"kind": "image", "id": client_request_id},
+        workload=WorkloadRef(id="creative.a1111.image", revision=1),
+        shape={
+            "profile_id": "test-sdxl",
+            "model": "test.safetensors",
+            "width": 1344,
+            "height": 768,
+            "steps": 20,
+            "batch_size": 1,
+            "controlnet": False,
+            "upscale": False,
+        },
+    )
+
+
 def test_schema_v3_creates_resource_tables(tmp_path: Path):
     store = SQLiteRuntimeStore(tmp_path / "runtime.db")
     assert store.schema_version() == RUNTIME_SCHEMA_VERSION
@@ -289,15 +308,15 @@ def test_request_gets_fenced_exclusive_allocation_and_completes(tmp_path: Path):
     assert completed["allocation"]["state"] == "RELEASED"
 
 
-def test_generation_lane_blocks_second_exclusive_request(tmp_path: Path):
+def test_generation_lane_fails_over_second_exclusive_request_to_other_gpu(tmp_path: Path):
     manager = broker(tmp_path)
     first = manager.create_request(h3_request("first"))
     second = manager.create_request(h3_request("second"))
 
     assert first["state"] == "READY"
     assert first["allocation"]["devices"] == ["cuda:physical:1"]
-    assert second["state"] == "WAITING"
-    assert second["reason"]["code"] == "WAITING_FOR_CAPACITY"
+    assert second["state"] == "READY"
+    assert second["allocation"]["devices"] == ["cuda:physical:0"]
 
 
 def test_capacity_error_reports_required_policy_and_observed_vram(tmp_path: Path):
@@ -450,6 +469,28 @@ def test_only_verified_controlled_samples_can_promote_profile(tmp_path: Path):
     assert promoted["safety_margin"] == 0.15
 
 
+def test_stale_success_measurement_does_not_inflate_profile(tmp_path: Path):
+    manager = broker(tmp_path)
+    request = manager.create_request(h3_request("stale-profile-seed"), schedule=False)
+    manager.schedule_request(request["request_id"], dry_run=True)
+    profile = manager.store.list_profiles("creative.h3.t2va")[0]
+
+    manager.add_measurement(
+        profile["profile_id"],
+        MeasurementCreate(
+            source="production",
+            shape=profile["shape"],
+            peak={"vram_mib": 24500, "ram_mib": 30000, "swap_mib": 0},
+            outcome="success",
+            telemetry_confidence="stale",
+        ),
+    )
+
+    unchanged = manager.store.get_profile(profile["profile_id"])
+    assert unchanged["vram_peak_mib"] == profile["vram_peak_mib"]
+    assert unchanged["sample_count"] == profile["sample_count"]
+
+
 def test_activity_registry_rejects_new_work_while_draining():
     endpoint = "http://127.0.0.1:8500"
     ACTIVITY.reset()
@@ -495,6 +536,62 @@ def test_telemetry_circuit_breaker_uses_stale_cache():
     assert provider.calls == 1
 
 
+def test_stale_telemetry_never_advertises_cached_gpu_as_schedulable():
+    collector = TelemetryCollector(lambda: [])
+    collector._last = {
+        "confidence": "verified",
+        "devices": [
+            {
+                "device_id": "cuda:physical:0",
+                "free_memory_mib": 24000,
+                "telemetry_confidence": "verified",
+                "schedulable": True,
+            }
+        ],
+    }
+
+    stale = collector._stale_snapshot("probe_in_progress")
+
+    assert stale["confidence"] == "stale"
+    assert stale["devices"][0]["telemetry_confidence"] == "stale"
+    assert stale["devices"][0]["schedulable"] is False
+    assert stale["devices"][0]["health_reason"] == "probe_in_progress"
+
+
+def test_production_observation_records_incremental_vram(tmp_path: Path):
+    manager = broker(tmp_path)
+    captured = {}
+    manager.store.add_measurement = lambda profile_id, payload: captured.update(
+        {"profile_id": profile_id, "payload": payload}
+    )
+    manager._observations["allocation"] = {
+        "request_id": "request",
+        "profile_id": "profile",
+        "devices": ["cuda:physical:0"],
+        "started_monotonic": 0.0,
+        "baseline": {"vram_mib": 842, "ram_mib": 10000},
+        "peak": {"vram_mib": 23858, "ram_mib": 14000},
+        "confidence": "verified",
+    }
+
+    manager._finish_observation(
+        {
+            "request_id": "request",
+            "shape": {"model": "test"},
+            "allocation": {
+                "allocation_id": "allocation",
+                "profile_id": "profile",
+                "devices": ["cuda:physical:0"],
+            },
+        },
+        "completed",
+    )
+
+    assert captured["profile_id"] == "profile"
+    assert captured["payload"]["peak"]["vram_mib"] == 23016
+    assert captured["payload"]["peak"]["ram_mib"] == 4000
+
+
 def test_allocation_race_is_serialized_by_sqlite(tmp_path: Path):
     manager = broker(tmp_path)
     request = manager.create_request(h3_request(), schedule=False)
@@ -526,26 +623,26 @@ def test_dual_gpu_llm_allocation_is_atomic(tmp_path: Path):
     }
 
 
-def test_registry_partitions_llm_and_creative_workloads_by_gpu(tmp_path: Path):
+def test_registry_allows_chat_and_creative_failover_across_healthy_gpus(tmp_path: Path):
     manager = ResourceBroker(tmp_path / "affinity.db", REGISTRY, telemetry=StaticTelemetry())
     workloads = manager.registry.document["workloads"]
     for workload in workloads:
         eligible = set(workload["placement"].get("eligible_devices") or [])
         if workload["kind"] in {"llm", "embedding"}:
             if workload["id"] == "llm.chat":
-                # The explicit two-GPU large-model path remains available,
-                # but the only one-GPU chat instance is fixed to GPU 0.
                 instances = set(workload["placement"].get("runtime_instances") or [])
-                assert instances == {"llm-chat", "llm-dual"}
+                assert instances == {"llm-chat", "llm-chat-gpu1", "llm-dual"}
                 assert workload["placement"]["eligible_device_sets"] == [
                     ["cuda:physical:0"],
+                    ["cuda:physical:1"],
                     ["cuda:physical:0", "cuda:physical:1"],
                 ]
                 assert manager.store.get_runtime("llm-chat")["devices"] == ["cuda:physical:0"]
+                assert manager.store.get_runtime("llm-chat-gpu1")["devices"] == ["cuda:physical:1"]
             else:
                 assert eligible == {"cuda:physical:0"}
         elif workload["kind"] in {"image", "video"}:
-            assert eligible == {"cuda:physical:1"}
+            assert eligible == {"cuda:physical:0", "cuda:physical:1"}
 
 
 def test_on_demand_prepare_does_not_promote_runtime_to_always_ready(tmp_path: Path, monkeypatch):
@@ -560,6 +657,13 @@ def test_on_demand_prepare_does_not_promote_runtime_to_always_ready(tmp_path: Pa
         lifecycle,
         "probe",
         lambda _definition, endpoint: RuntimeProbe(True, endpoint, "test-checkpoint", None),
+    )
+    monkeypatch.setattr(
+        lifecycle,
+        "_systemd_state",
+        lambda _unit: __import__("llm_manager.resources.lifecycle", fromlist=["SystemdState"]).SystemdState(
+            True, 123, "active", "running"
+        ),
     )
     workload = manager.registry.workload("creative.a1111.image", 1)
     runtime, probe = lifecycle.prepare(
@@ -591,25 +695,111 @@ def test_restore_never_eviction_loops_two_desired_residents(tmp_path: Path):
 
 def test_non_preemptible_runtime_blocks_conflicting_placement(tmp_path: Path):
     manager = broker(tmp_path)
-    manager.store.update_runtime(
-        "creative-h3-gpu0",
-        observed_state="ready",
-        accepting_work=True,
-        preemptible=False,
-    )
     first = manager.create_request(h3_request("non-preemptible"))
     assert first["state"] == "READY"
     assert first["allocation"]["devices"] == ["cuda:physical:1"]
 
-    manager.store.update_runtime(
-        "creative-h3-gpu1",
-        observed_state="ready",
-        accepting_work=True,
-        preemptible=False,
-    )
+    for runtime_id in ("creative-h3-gpu0", "creative-h3-gpu1"):
+        manager.store.update_runtime(
+            runtime_id,
+            observed_state="ready",
+            accepting_work=True,
+            preemptible=False,
+        )
     waiting = manager.create_request(h3_request("both-non-preemptible"))
     assert waiting["state"] == "WAITING"
     assert "active/pinned runtimes" in waiting["reason"]["message"]
+
+
+def test_partial_gpu_telemetry_keeps_surviving_device_schedulable(tmp_path: Path):
+    class OneLostProvider:
+        name = "one-lost"
+
+        def collect_device(self, configured):
+            if configured["id"] == "cuda:physical:0":
+                raise RuntimeError("Unable to determine the device handle: GPU is lost")
+            return {
+                "physical_index": configured["physical_index"],
+                "uuid": configured["uuid"],
+                "pci_bus_id": configured["pci_bus_id"],
+                "name": configured["name"],
+                "total_memory_mib": 24576,
+                "used_memory_mib": 1024,
+                "free_memory_mib": 23552,
+                "utilization_percent": 0,
+                "temperature_c": 35,
+                "power_watts": 20.0,
+            }
+
+    manager = ResourceBroker(tmp_path / "one-lost.db", REGISTRY)
+    manager.store.update_control(True, expected_version=1, actor="test", reason="test one-card failover")
+    manager.telemetry = TelemetryCollector(
+        manager.registry.devices,
+        provider=OneLostProvider(),
+        cache_seconds=0.1,
+        base_backoff_seconds=1,
+    )
+    manager.lifecycle = ReadyLifecycle(manager.store)
+    manager._last_discovery_monotonic = __import__("time").monotonic()
+    for runtime in manager.store.list_runtimes():
+        manager.store.update_runtime(runtime["runtime_id"], observed_state="stopped")
+
+    manager.telemetry.snapshot(force=True)
+    topology = manager.topology()
+    health = {row["device_id"]: row["health_state"] for row in topology["devices"]}
+    assert health == {"cuda:physical:0": "lost", "cuda:physical:1": "healthy"}
+
+    request = manager.create_request(a1111_request("one-lost"))
+    assert request["state"] == "READY"
+    assert request["allocation"]["devices"] == ["cuda:physical:1"]
+
+
+def test_all_lost_gpu_telemetry_waits_without_static_capacity_fallback(tmp_path: Path):
+    class AllLostProvider:
+        name = "all-lost"
+
+        def collect_device(self, _configured):
+            raise RuntimeError("Unable to determine the device handle: GPU is lost")
+
+    manager = ResourceBroker(tmp_path / "all-lost.db", REGISTRY)
+    manager.store.update_control(True, expected_version=1, actor="test", reason="test lost-card guard")
+    manager.telemetry = TelemetryCollector(
+        manager.registry.devices,
+        provider=AllLostProvider(),
+        cache_seconds=0.1,
+        base_backoff_seconds=1,
+    )
+    manager.lifecycle = ReadyLifecycle(manager.store)
+    manager._last_discovery_monotonic = __import__("time").monotonic()
+    for runtime in manager.store.list_runtimes():
+        manager.store.update_runtime(runtime["runtime_id"], observed_state="stopped")
+
+    request = manager.create_request(a1111_request("all-lost"))
+    assert request["state"] == "WAITING"
+    assert request["reason"]["code"] == "GPU_LOST"
+    assert request.get("allocation") is None
+
+
+def test_systemd_instance_probe_rejects_endpoint_owned_by_another_unit(tmp_path: Path, monkeypatch):
+    manager = broker(tmp_path)
+    lifecycle = LifecycleManager(manager.registry, manager.store)
+    called = []
+    monkeypatch.setattr(
+        lifecycle,
+        "_systemd_state",
+        lambda _unit: __import__("llm_manager.resources.lifecycle", fromlist=["SystemdState"]).SystemdState(
+            False, 0, "inactive", "dead"
+        ),
+    )
+    monkeypatch.setattr(lifecycle, "probe", lambda *_args: called.append(True))
+    definition = manager.registry.runtime("creative-comfy")
+    instance = next(row for row in manager.registry.instances() if row["id"] == "creative-comfy-gpu1")
+
+    result = lifecycle.probe_instance(definition, instance)
+
+    assert result.ready is False
+    assert "inactive/dead" in str(result.detail)
+    assert called == []
 
 
 def test_resource_http_contract(tmp_path: Path):

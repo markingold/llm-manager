@@ -134,17 +134,18 @@ class ResourceStore:
                 total = int(row.get("total_memory_mib") or 0)
                 reserve = int(row.get("safety_reserve_mib") or 0)
                 connection.execute(
-                    "INSERT INTO resource_devices(device_id,host_id,kind,physical_index,name,total_memory_mib,"
+                    "INSERT INTO resource_devices(device_id,host_id,kind,physical_index,uuid,name,total_memory_mib,"
                     "schedulable_memory_mib,capabilities_json,administrative_state,health_state,created_at,updated_at) "
-                    "VALUES (?, 'local', ?, ?, ?, ?, ?, ?, 'online', 'unknown', ?, ?) "
+                    "VALUES (?, 'local', ?, ?, ?, ?, ?, ?, ?, 'online', 'unknown', ?, ?) "
                     "ON CONFLICT(device_id) DO UPDATE SET kind=excluded.kind,physical_index=excluded.physical_index,"
-                    "name=excluded.name,total_memory_mib=excluded.total_memory_mib,"
+                    "uuid=COALESCE(excluded.uuid,resource_devices.uuid),name=excluded.name,total_memory_mib=excluded.total_memory_mib,"
                     "schedulable_memory_mib=excluded.schedulable_memory_mib,capabilities_json=excluded.capabilities_json,"
                     "updated_at=excluded.updated_at",
                     (
                         device_id,
                         str(row["kind"]),
                         row.get("physical_index"),
+                        row.get("uuid"),
                         str(row["name"]),
                         total,
                         max(0, total - reserve),
@@ -400,7 +401,7 @@ class ResourceStore:
                     "UPDATE resource_profiles SET confidence='unsafe',updated_at=? WHERE profile_id=?",
                     (now, profile_id),
                 )
-            elif payload["outcome"] == "success":
+            elif payload["outcome"] == "success" and payload.get("telemetry_confidence") == "verified":
                 peak = payload.get("peak") or {}
                 observed_vram = int(peak.get("vram_mib") or 0)
                 observed_ram = int(peak.get("ram_mib") or 0)

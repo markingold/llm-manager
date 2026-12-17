@@ -88,6 +88,66 @@ class RouterChatResponse(BaseModel):
     routing: dict[str, Any]
 
 
+class RouterWebSearchConfig(BaseModel):
+    external_web_access: bool = True
+    tool_choice: Literal["auto", "required"] = "required"
+
+
+class RouterResearchRequest(BaseModel):
+    """Hosted OpenAI web research with a strict structured result."""
+
+    model_config = {"protected_namespaces": ()}
+    task_type: Literal["research"] = "research"
+    project_id: str | None = None
+    instructions: str = Field(min_length=1, max_length=30_000)
+    input: str | dict[str, Any] | list[Any]
+    json_schema: dict[str, Any]
+    max_output_tokens: int = Field(default=6000, ge=64, le=100_000)
+    web_search: RouterWebSearchConfig = Field(default_factory=RouterWebSearchConfig)
+    provider_preferences: RouterProviderPreferences = Field(
+        default_factory=lambda: RouterProviderPreferences(
+            strategy="strict_provider",
+            service_tier="high",
+            paid_allowed=True,
+            allow_fallbacks=False,
+            preferred_provider="openai",
+        )
+    )
+    model_preferences: RouterModelPreferences = Field(default_factory=RouterModelPreferences)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    def provider_json_schema(self) -> dict[str, Any]:
+        if isinstance(self.json_schema.get("schema"), dict):
+            return {
+                "name": str(self.json_schema.get("name") or "research_result"),
+                "strict": bool(self.json_schema.get("strict", True)),
+                "schema": self.json_schema["schema"],
+            }
+        return {
+            "name": "research_result",
+            "strict": True,
+            "schema": self.json_schema,
+        }
+
+
+class RouterResearchSource(BaseModel):
+    url: str
+    title: str | None = None
+    source_type: str = "web"
+
+
+class RouterResearchResponse(BaseModel):
+    id: str
+    object: str = "response.research"
+    created: int
+    model: str
+    provider: Literal["openai"] = "openai"
+    output: Any
+    sources: list[RouterResearchSource] = Field(default_factory=list)
+    usage: RouterUsage
+    routing: dict[str, Any]
+
+
 class RouterCompletionRequest(BaseModel):
     model_config = {"protected_namespaces": ()}
     task_type: Literal["completion"] = "completion"

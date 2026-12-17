@@ -268,6 +268,50 @@
       font-size: 12px;
     }
 
+    [data-nav-section="resources"],
+    #resourceDeviceGrid > .card {
+      min-width: 0;
+    }
+
+    #resourceDeviceGrid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    #resourceDeviceGrid table {
+      min-width: 420px;
+    }
+
+    #resourceDeviceGrid caption {
+      padding: 8px;
+      text-align: left;
+      font-weight: 600;
+    }
+
+    #resourceDeviceGrid td,
+    #resourceDeviceGrid .mono,
+    .resource-runtime-table td {
+      overflow-wrap: anywhere;
+    }
+
+    #resourceDeviceGrid td:nth-child(2),
+    #resourceDeviceGrid td:nth-child(3) {
+      white-space: nowrap;
+    }
+
+    .resource-runtime-table {
+      table-layout: fixed;
+    }
+
+    @media (max-width: 980px) {
+      #resourceDeviceGrid {
+        grid-template-columns: minmax(0, 1fr);
+      }
+
+      [data-nav-section="resources"] .gpu-chart-grid {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+
     th,
     td {
       border-bottom: 1px solid rgba(148, 163, 184, 0.18);
@@ -595,14 +639,15 @@
         <div class="row"><span class="pill" style="border-color:#38bdf8">VRAM used</span><span class="pill" style="border-color:#f59e0b">GPU activity</span><span id="resourceGpuChartStatus" class="muted">Paused · updates only while Resources is visible</span></div>
         <div id="resourceGpuCharts" class="gpu-chart-grid" style="margin-top:12px"></div>
       </div>
-      <div class="card" data-surface="read"><h2>Devices and resident runtimes</h2><div id="resourceDeviceGrid" class="grid2"></div></div>
+      <div class="card" data-surface="read"><h2>What’s using GPU memory</h2><div id="resourceDeviceGrid" class="grid2"></div></div>
+      <div class="card" data-surface="read">
+        <h2>Managed runtimes</h2>
+        <p class="muted">Unload releases a runtime’s models and may stop its service. Busy, pinned, and reserved runtimes cannot be unloaded. New work can load an unloaded runtime again.</p>
+        <div class="table-wrap"><table class="resource-runtime-table"><thead><tr><th>Runtime</th><th>Devices</th><th>Observed</th><th>Desired</th><th>In flight</th><th>Model</th><th>Action</th></tr></thead><tbody id="resourceRuntimesBody"></tbody></table></div>
+      </div>
       <div class="card" data-surface="read">
         <h2>Resource requests</h2>
         <div class="table-wrap"><table><thead><tr><th>Request</th><th>Workload</th><th>Priority</th><th>State</th><th>Devices</th><th>Reason</th></tr></thead><tbody id="resourceRequestsBody"></tbody></table></div>
-      </div>
-      <div class="card" data-surface="read">
-        <h2>Managed runtimes</h2>
-        <div class="table-wrap"><table><thead><tr><th>Runtime</th><th>Devices</th><th>Observed</th><th>Desired</th><th>In flight</th><th>Model</th></tr></thead><tbody id="resourceRuntimesBody"></tbody></table></div>
       </div>
     </section>
 
@@ -1201,7 +1246,7 @@
     </section>
   </main>
 
-  <script type="module" src="app.js?v=20260823_1"></script>
+  <script type="module" src="app.js?v=20260904_1"></script>
 </body>
 
 </html>

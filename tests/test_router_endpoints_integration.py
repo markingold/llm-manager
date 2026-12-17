@@ -276,6 +276,104 @@ def test_chat_endpoint_accepts_null_usage_from_local_backend(monkeypatch: pytest
     assert response.json()["usage"] == {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
 
+def test_research_endpoint_uses_openai_responses_web_search_and_strict_json(monkeypatch: pytest.MonkeyPatch):
+    catalog = _catalog()
+    catalog["openai"]["allowed"].append({
+        "id": "direct/research",
+        "enabled": True,
+        "priority": 0,
+        "routing_tier": "high",
+        "capabilities": ["chat", "structured_output", "tool_calling"],
+    })
+    _configure(catalog, _policies(["openai"]))
+    server.write_env({"OPENAI_API_KEY": "test-placeholder"})
+    captured: dict = {}
+
+    def dispatch(provider, env, payload):
+        captured.update({"provider": provider, "payload": payload})
+        return {
+            "id": "resp_test",
+            "model": "direct/research",
+            "created_at": 123,
+            "output": [
+                {
+                    "type": "web_search_call",
+                    "action": {
+                        "sources": [
+                            {"type": "url", "url": "https://example.test/menu", "title": "Dinner menu"}
+                        ]
+                    },
+                },
+                {
+                    "type": "message",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": '{"answer":"call the chef"}',
+                            "annotations": [],
+                        }
+                    ],
+                },
+            ],
+            "usage": {"input_tokens": 40, "output_tokens": 12, "total_tokens": 52},
+        }
+
+    monkeypatch.setattr(server, "_dispatch_provider_responses", dispatch)
+    with TestClient(server.app) as client:
+        response = client.post("/router/research", json={
+            "project_id": "vacation-planner",
+            "instructions": "Find the official restaurant menu and return evidence.",
+            "input": {"restaurant": "Example"},
+            "json_schema": {
+                "name": "restaurant_result",
+                "strict": True,
+                "schema": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {"answer": {"type": "string"}},
+                    "required": ["answer"],
+                },
+            },
+        })
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["output"] == {"answer": "call the chef"}
+    assert body["sources"] == [{
+        "url": "https://example.test/menu",
+        "title": "Dinner menu",
+        "source_type": "url",
+    }]
+    assert body["usage"]["total_tokens"] == 52
+    assert captured["provider"] == "openai"
+    assert captured["payload"]["tools"] == [{"type": "web_search", "external_web_access": True}]
+    assert captured["payload"]["tool_choice"] == "required"
+    assert captured["payload"]["text"]["format"] == {
+        "type": "json_schema",
+        "name": "restaurant_result",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {"answer": {"type": "string"}},
+            "required": ["answer"],
+        },
+    }
+    assert body["routing"]["task_type"] == "research"
+    assert body["routing"]["source_count"] == 1
+
+
+def test_research_endpoint_rejects_paid_provider_opt_out():
+    with TestClient(server.app) as client:
+        response = client.post("/router/research", json={
+            "instructions": "Research this restaurant.",
+            "input": "Example",
+            "json_schema": {"type": "object", "properties": {}},
+            "provider_preferences": {"paid_allowed": False},
+        })
+    assert response.status_code == 422
+
+
 def test_route_test_preserves_tool_requirements_when_selecting_models(monkeypatch: pytest.MonkeyPatch):
     catalog = _catalog()
     catalog["openrouter"]["free"] = [
@@ -336,6 +434,72 @@ def test_completion_endpoint_falls_back_after_provider_error(monkeypatch: pytest
     assert body["provider"] == "openai"
     assert body["choices"][0]["text"] == "completed"
     assert body["routing"]["attempt_errors"][0]["error"]["type"] == "rate_limited"
+
+
+def test_managed_local_chat_uses_allocated_failover_endpoint_and_releases(monkeypatch: pytest.MonkeyPatch):
+    events = []
+
+    class Registry:
+        policy = {"lease_ttl_seconds": 60}
+
+    class Manager:
+        registry = Registry()
+
+        @staticmethod
+        def is_enabled():
+            return True
+
+        @staticmethod
+        def create_request(payload):
+            events.append(("create", payload.shape))
+            return {
+                "request_id": "rq-failover",
+                "state": "READY",
+                "allocation": {
+                    "allocation_id": "al-failover",
+                    "fencing_token": 7,
+                    "runtime_instance_id": "llm-chat-gpu1",
+                    "devices": ["cuda:physical:1"],
+                    "endpoint": "http://127.0.0.1:8511",
+                },
+            }
+
+        @staticmethod
+        def heartbeat(request_id, payload):
+            events.append(("heartbeat", request_id, payload.fencing_token))
+
+        @staticmethod
+        def finish(request_id, payload, outcome):
+            events.append(("finish", request_id, payload.fencing_token, outcome))
+
+    monkeypatch.setattr(server, "_resource_broker", lambda: Manager())
+    monkeypatch.setattr(
+        server,
+        "_local_endpoint_for_model",
+        lambda *_args, **_kwargs: {
+            "mode": "chat",
+            "backend": "llamacpp",
+            "base": "http://127.0.0.1:8500",
+            "active_model": "active-model",
+        },
+    )
+    monkeypatch.setattr(
+        server.LocalProviderAdapter,
+        "chat",
+        lambda _self, request: {
+            "choices": [{"message": {"role": "assistant", "content": request["base"]}}],
+        },
+    )
+
+    result = server._dispatch_managed_local_chat(
+        {},
+        {"model": "chat_active_model", "messages": [], "max_tokens": 128},
+        provider_models={},
+    )
+
+    assert result["choices"][0]["message"]["content"] == "http://127.0.0.1:8511"
+    assert result["__resource_routing__"]["devices"] == ["cuda:physical:1"]
+    assert ("finish", "rq-failover", 7, "completed") in events
 
 
 def test_governance_write_and_rollback_round_trip_through_http():
