@@ -1,4 +1,4 @@
-import { api } from "../api.js?v=20260904_1";
+import { api } from "../api.js?v=20261216_lite";
 import {
   $,
   setStatus,
@@ -9,9 +9,9 @@ import {
   fmtEngineMeta,
   setSelectOptions,
   setEngineButtonStates,
-} from "../ui-core.js?v=20260904_1";
-import { refreshEvalPanel } from "./evaluation.js?v=20260904_1";
-import { refreshRouterPanel } from "./router.js?v=20260904_1";
+} from "../ui-core.js?v=20261216_lite";
+import { refreshEvalPanel } from "./evaluation.js?v=20261216_lite";
+import { refreshRouterPanel } from "./router.js?v=20261216_lite";
 
 const UI_BUILD = "phase-a-ops-v5";
 const MAX_CONVERSION_ROWS = 30;
@@ -814,7 +814,9 @@ async function refreshModels() {
   syncAllBackendSelectors(MODEL_CACHE, ENGINE_STATUS_CACHE);
 }
 
-export async function refreshAll() {
+let instanceCapabilities = {};
+export async function refreshAll(capabilities) {
+  if (capabilities?.mode) instanceCapabilities = capabilities;
   try {
     const hint = $("cacheHint");
     if (hint) {
@@ -831,6 +833,10 @@ export async function refreshAll() {
       apiBubble.className = "pill ok";
     }
 
+    if (instanceCapabilities.mode === "lite") {
+      await Promise.all([refreshEvalPanel(), refreshRouterPanel()]);
+      return;
+    }
     COMPONENT_CACHE = await api("/components");
     updateBackendCapabilities(COMPONENT_CACHE);
     applyInstalledComponentVisibility();

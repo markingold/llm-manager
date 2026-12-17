@@ -15,10 +15,15 @@ export function setStatus(msg, tone = "info") {
   const box = $("statusBox");
   box.textContent = msg;
   box.className = `status ${tone}`;
+  const liteBox = $("liteStatus");
+  if (liteBox) liteBox.textContent = msg;
 }
 
 export function setOut(obj) {
-  $("out").textContent = typeof obj === "string" ? obj : JSON.stringify(obj, null, 2);
+  const text = typeof obj === "string" ? obj : JSON.stringify(obj, null, 2);
+  $("out").textContent = text;
+  const liteOut = $("liteOut");
+  if (liteOut) liteOut.textContent = text;
 }
 
 export function setBudgetBanner(message, tone = "warn") {

@@ -1,5 +1,5 @@
-import { api } from "../api.js?v=20260904_1";
-import { $, escapeHtml, setOut } from "../ui-core.js?v=20260904_1";
+import { api } from "../api.js?v=20261216_lite";
+import { $, escapeHtml, setOut } from "../ui-core.js?v=20261216_lite";
 
 const API_FILTER_KEYS = [
   "status",
@@ -43,6 +43,7 @@ const PRESETS = {
 
 let LAST_QUEUE = null;
 let LAST_WORKERS = null;
+let REMOTE_ONLY = false;
 
 function urlParams() {
   return new URLSearchParams(window.location.search || "");
@@ -170,7 +171,7 @@ function updateEvalContext() {
 function defaultSuiteTemplate(name, version) {
   return {
     target_mode: "chat",
-    candidate_models: ["chat_active_model"],
+    candidate_models: REMOTE_ONLY ? ["openrouter.free:replace-with-curated-model-id"] : ["chat_active_model"],
     variants: [{ variant_id: "baseline", temperature: 0.2, top_p: 0.9, max_tokens: 120, stop: [] }],
     cases: [{ case_id: "case-1", prompt: "Hello", expected_contains: ["Hello"], tags: ["smoke"] }],
     case_pass_threshold_pct: 1.0,
@@ -920,7 +921,8 @@ async function runScheduledEvaluationJob(jobName) {
   }
 }
 
-export function wireEvaluationDomain() {
+export function wireEvaluationDomain(capabilities = {}) {
+  REMOTE_ONLY = capabilities.mode === "lite";
   const loaded = loadFiltersFromUrl();
   applyFilterValuesToInputs(loaded);
 

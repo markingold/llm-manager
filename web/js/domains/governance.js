@@ -1,5 +1,5 @@
-import { api } from "../api.js?v=20260904_1";
-import { $, escapeHtml, setOut } from "../ui-core.js?v=20260904_1";
+import { api } from "../api.js?v=20261216_lite";
+import { $, escapeHtml, setOut } from "../ui-core.js?v=20261216_lite";
 
 const DOCS = {
   models: null,
@@ -12,6 +12,7 @@ const VERSIONS = {
 };
 
 let CURATED_ROWS = [];
+let REMOTE_ONLY = false;
 
 function selectedResource() {
   return $("govResource")?.value || "models";
@@ -82,7 +83,7 @@ function renderCuratedRows(rows) {
   const body = $("curatedModelsBody");
   if (!body) return;
 
-  CURATED_ROWS = Array.isArray(rows) ? rows : [];
+  CURATED_ROWS = Array.isArray(rows) ? rows.filter((row) => !REMOTE_ONLY || row?.provider !== "local") : [];
   if (!CURATED_ROWS.length) {
     body.innerHTML = '<tr><td colspan="7" class="muted">No curated model rows found for current filters.</td></tr>';
     return;
@@ -319,7 +320,13 @@ async function applyProviderFlags() {
   }
 }
 
-export function wireGovernanceDomain() {
+export function wireGovernanceDomain(capabilities = {}) {
+  REMOTE_ONLY = capabilities.mode === "lite";
+  if (REMOTE_ONLY) {
+    for (const selector of ["#curatedProviderFilter option[value='local']", "#curatedBucketFilter option[value='slots']", "#curatedBucketFilter option[value='converted_models']"]) {
+      document.querySelector(selector)?.remove();
+    }
+  }
   $("govResource")?.addEventListener("change", setEditorFromResource);
   $("btnGovRefresh")?.addEventListener("click", refreshGovernancePanel);
   $("btnGovValidate")?.addEventListener("click", () => governanceWrite(true));

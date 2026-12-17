@@ -1,4 +1,4 @@
-import { $ } from "../ui-core.js?v=20260904_1";
+import { $ } from "../ui-core.js?v=20261216_lite";
 
 const NAV_SECTIONS = ["operations", "resources", "router", "evaluation", "providers-budget", "jobs", "setup"];
 const SURFACES = ["all", "read", "mutate"];
@@ -41,15 +41,26 @@ function setSurfaceFilter(surface) {
   }
 }
 
-export function wireShellDomain() {
+export function wireShellDomain(capabilities = {}) {
   const params = currentParams();
-  const initialNav = NAV_SECTIONS.includes(params.get("nav")) ? params.get("nav") : "operations";
+  const lite = capabilities.mode === "lite";
+  const available = lite ? ["router", "evaluation", "providers-budget"] : NAV_SECTIONS;
+  const initialNav = available.includes(params.get("nav")) ? params.get("nav") : (lite ? "router" : "operations");
   const initialSurface = SURFACES.includes(params.get("surface")) ? params.get("surface") : "all";
+
+  for (const section of NAV_SECTIONS) {
+    const button = document.querySelector(`[data-nav-btn="${section}"]`);
+    if (button) button.hidden = !available.includes(section);
+  }
+  const mode = $("instanceMode");
+  if (mode) mode.textContent = lite ? "Lite mode · remote providers only" : "Full mode";
+  const feedback = $("liteFeedback");
+  if (feedback) feedback.style.display = lite ? "" : "none";
 
   setActiveNav(initialNav);
   setSurfaceFilter(initialSurface);
 
-  for (const section of NAV_SECTIONS) {
+  for (const section of available) {
     document.querySelector(`[data-nav-btn="${section}"]`)?.addEventListener("click", () => {
       setActiveNav(section);
       setUrlParam("nav", section);

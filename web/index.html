@@ -392,6 +392,7 @@
 <body>
   <header>
     <h1>LLM Manager</h1>
+    <div id="instanceMode" class="muted" role="status">Checking instance capabilities…</div>
     <div class="muted">WebUI talks to <span class="mono">/llm-manager-api</span> via Apache reverse proxy.</div>
     <div class="nav-row">
       <button class="nav-btn" data-nav-btn="operations">Operations</button>
@@ -413,6 +414,11 @@
   <main>
     <div id="resourceDisabledBanner" class="status warn" style="display:none" role="status">
       Model manager is OFF. GPU/RAM telemetry remains visible, but llm-manager will not admit work or change running models and services.
+    </div>
+    <div id="liteFeedback" class="card" style="display:none" role="status">
+      <h2>Latest action</h2>
+      <div id="liteStatus" class="muted"></div>
+      <pre id="liteOut">No actions yet.</pre>
     </div>
     <section data-nav-section="operations">
     <div class="card" data-surface="read">
@@ -1246,7 +1252,7 @@
     </section>
   </main>
 
-  <script type="module" src="app.js?v=20260904_1"></script>
+  <script type="module" src="app.js?v=20261216_lite"></script>
 </body>
 
 </html>
