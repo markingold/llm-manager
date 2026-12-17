@@ -33,3 +33,4 @@ When planning changes are made:
 1. update the most specific active companion source plan first
 2. then update the consolidated documents if prioritization, checklist items, or decisions changed
 3. when a source plan is closed, move it to `docs/plans/retired/` and update consolidated references to point at the retired path
+- `LITE_MODE_PLAN.md` - three-phase remote-only deployment mode and evaluation sharing plan
