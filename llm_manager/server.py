@@ -164,6 +164,9 @@ except ImportError:  # Support direct execution via `python llm_manager/server.p
 # -----------------------------------------------------------------------------
 PACKAGE_ROOT = Path(__file__).resolve().parent
 SOURCE_ROOT = PACKAGE_ROOT.parent
+LLM_MANAGER_MODE = os.getenv("LLM_MANAGER_MODE", "full").strip().lower()
+if LLM_MANAGER_MODE not in {"full", "lite"}:
+    raise ValueError("LLM_MANAGER_MODE must be 'full' or 'lite'")
 ROOT = Path(
     os.getenv(
         "LLM_MANAGER_HOME",
@@ -605,7 +608,7 @@ def _component_job_runner() -> ManagedJobRunner:
 async def _app_lifespan(_app: FastAPI):
     _startup_runtime_reconciliation()
     resource_broker = None
-    if _env_flag(os.getenv("LLM_RESOURCE_MANAGER_AUTOSTART"), True):
+    if LLM_MANAGER_MODE == "full" and _env_flag(os.getenv("LLM_RESOURCE_MANAGER_AUTOSTART"), True):
         resource_broker = _resource_broker()
         # Runtime control is authoritative. Discovery is passive and remains
         # useful while disabled; scheduling starts only after an explicit
@@ -613,9 +616,11 @@ async def _app_lifespan(_app: FastAPI):
         resource_broker.discover_runtimes()
         if resource_broker.is_enabled():
             resource_broker.start()
-    _component_registry().refresh_async()
-    recovered_component_jobs = _component_job_runner().recovered_jobs
-    start_companion_version_checks()
+    recovered_component_jobs = 0
+    if LLM_MANAGER_MODE == "full":
+        _component_registry().refresh_async()
+        recovered_component_jobs = _component_job_runner().recovered_jobs
+        start_companion_version_checks()
     log.info(
         "LLM Manager API started",
         extra={
@@ -631,7 +636,8 @@ async def _app_lifespan(_app: FastAPI):
         EVAL_SCHEDULER_STOP_EVENT.set()
         if resource_broker is not None:
             resource_broker.stop()
-        stop_companion_version_checks()
+        if LLM_MANAGER_MODE == "full":
+            stop_companion_version_checks()
         log.info("LLM Manager API stopped", extra={"event": "component.stopped"})
 
 
@@ -647,7 +653,16 @@ async def request_log_middleware(request, call_next):
     response = None
     status = 500
     try:
-        response = await call_next(request)
+        path = request.url.path.rstrip("/") or "/"
+        local_paths = ("/resources", "/backends", "/components", "/component-jobs", "/models",
+                       "/switch", "/bounce", "/inspect", "/vram", "/test-chat", "/test-intent",
+                       "/test-util", "/jobs", "/conversions", "/engines")
+        if LLM_MANAGER_MODE == "lite" and any(path == p or path.startswith(p + "/") for p in local_paths):
+            response = JSONResponse({"detail": {"code": "FEATURE_DISABLED_IN_LITE_MODE",
+                                                 "message": "Local model management is unavailable in lite mode."}},
+                                    status_code=404)
+        else:
+            response = await call_next(request)
         status = int(response.status_code)
         return response
     except Exception as exc:
@@ -3703,6 +3718,17 @@ def _candidate_chain_resolution(
         else:
             filtered_chain = ["local"]
 
+    if LLM_MANAGER_MODE == "lite":
+        if (strategy == "strict_provider" and strict_target == "local") or tier_ctx.get("service_tier") == "local":
+            raise HTTPException(422, {"code": "FEATURE_DISABLED_IN_LITE_MODE", "message": "Local routing is unavailable in lite mode."})
+        filtered_chain = [lane for lane in filtered_chain if lane != "local"]
+        if task_type == "embed":
+            filtered_chain = [lane for lane in filtered_chain if lane != "openrouter.free"]
+        if free_only or not paid_allowed:
+            filtered_chain = [lane for lane in filtered_chain if lane not in {"openrouter.paid", "openai"}]
+        if not filtered_chain:
+            raise HTTPException(422, {"code": "NO_ELIGIBLE_REMOTE_LANE", "message": "No remote lane satisfies the request preferences in lite mode."})
+
     filtered_chain_pre_ranking = list(filtered_chain)
     ranking_policy = _dynamic_ranking_policy(policies)
     dynamic_reason = "policy_disabled"
@@ -4157,7 +4183,7 @@ def _constrain_chain_to_preferred_model(req, chain: list[str], provider_models: 
     matching_lanes: list[str] = []
 
     local = provider_models.get("local", {}) if isinstance(provider_models.get("local", {}), dict) else {}
-    for row in local.get("slots", []) if isinstance(local.get("slots", []), list) else []:
+    for row in local.get("slots", []) if LLM_MANAGER_MODE == "full" and isinstance(local.get("slots", []), list) else []:
         if not isinstance(row, dict) or not bool(row.get("enabled", True)):
             continue
         mode = _normalize_slot_mode(row.get("id"), default="")
@@ -4234,6 +4260,8 @@ def _pick_catalog_model(
     excluded_models: set[str] | None = None,
     policies: dict | None = None,
 ) -> tuple[str, str]:
+    if LLM_MANAGER_MODE == "lite" and lane == "local":
+        raise HTTPException(422, {"code": "FEATURE_DISABLED_IN_LITE_MODE", "message": "Local models are unavailable in lite mode."})
     def _priority_sort_key(row: dict) -> tuple[int, str]:
         try:
             priority = int(row.get("priority", 9999) or 9999)
@@ -4965,6 +4993,8 @@ def _dispatch_managed_local_chat(
 
 def _dispatch_provider_chat(provider: str, env: dict, payload: dict, provider_models: dict | None = None) -> dict:
     if provider == "local":
+        if LLM_MANAGER_MODE == "lite":
+            raise HTTPException(422, {"code": "FEATURE_DISABLED_IN_LITE_MODE", "message": "Local models are unavailable in lite mode."})
         try:
             return _dispatch_managed_local_chat(env, payload, provider_models=provider_models)
         except ResourceManagerDisabled:
@@ -5038,6 +5068,8 @@ def _dispatch_evaluation_chat_with_deadline(
 
 def _dispatch_provider_completions(provider: str, env: dict, payload: dict, provider_models: dict | None = None) -> dict:
     if provider == "local":
+        if LLM_MANAGER_MODE == "lite":
+            raise RuntimeError("Local providers are unavailable in lite mode")
         adapter = LocalProviderAdapter()
         local_endpoint = _local_endpoint_for_model(
             str(payload.get("model", "") or ""),
@@ -5070,6 +5102,8 @@ def _dispatch_provider_completions(provider: str, env: dict, payload: dict, prov
 
 def _dispatch_provider_embeddings(provider: str, env: dict, payload: dict, provider_models: dict | None = None) -> dict:
     if provider == "local":
+        if LLM_MANAGER_MODE == "lite":
+            raise RuntimeError("Local providers are unavailable in lite mode")
         adapter = LocalProviderAdapter()
         local_endpoint = _local_endpoint_for_model(
             str(payload.get("model", "") or ""),
@@ -6252,6 +6286,8 @@ def _resolve_eval_candidate(raw_candidate: str, target_mode: str, provider_model
 def _resolve_eval_candidates(req: LocalEvalRequest, provider_models: dict) -> list[dict]:
     candidates = req.candidate_models or _default_eval_models(req.target_mode)
     resolved = [_resolve_eval_candidate(c, req.target_mode, provider_models) for c in candidates]
+    if LLM_MANAGER_MODE == "lite" and any(candidate["provider"] == "local" for candidate in resolved):
+        raise HTTPException(422, {"code": "FEATURE_DISABLED_IN_LITE_MODE", "message": "Select remote evaluation candidates in lite mode."})
     policies = read_provider_policies()
     evaluation_policy = policies.get("evaluation", {}) if isinstance(policies.get("evaluation"), dict) else {}
     require_curated = bool(evaluation_policy.get("require_curated_remote", True)) or bool(req.require_curated_remote)
@@ -8486,6 +8522,11 @@ def _recover_evaluation_jobs() -> dict:
 def _enqueue_local_evaluation(req: LocalEvalRequest, priority: str) -> tuple[str, int, str]:
     if not req.cases:
         raise HTTPException(400, "cases must contain at least one test case")
+    if LLM_MANAGER_MODE == "lite" and (
+        not req.candidate_models
+        or any(_resolve_eval_candidate(candidate, req.target_mode, {})["provider"] == "local" for candidate in req.candidate_models)
+    ):
+        raise HTTPException(422, {"code": "FEATURE_DISABLED_IN_LITE_MODE", "message": "Select remote evaluation candidates in lite mode."})
     if priority not in EVAL_PRIORITY_ORDER:
         raise HTTPException(400, "priority must be interactive|batch|evaluation")
 
@@ -8647,8 +8688,11 @@ def _execute_evaluation_case(
             },
         }
 
-    local_base = _eval_base_for_mode(eval_mode, env, provider_models=provider_models).rstrip("/")
+    local_base = ""
     if provider == "local":
+        if LLM_MANAGER_MODE == "lite":
+            raise HTTPException(422, {"code": "FEATURE_DISABLED_IN_LITE_MODE", "message": "Local models are unavailable in lite mode."})
+        local_base = _eval_base_for_mode(eval_mode, env, provider_models=provider_models).rstrip("/")
         active_model = _active_model_name_for_mode(eval_mode)
         if not active_model:
             raise HTTPException(409, f"local {eval_mode} slot has no active model")
@@ -8800,6 +8844,11 @@ def _execute_evaluation_case(
 def _run_local_evaluation(req: LocalEvalRequest, run_id: str | None = None, queued_meta: dict | None = None) -> dict:
     if not req.cases:
         raise HTTPException(400, "cases must contain at least one test case")
+    if LLM_MANAGER_MODE == "lite" and (
+        not req.candidate_models
+        or any(_resolve_eval_candidate(candidate, req.target_mode, {})["provider"] == "local" for candidate in req.candidate_models)
+    ):
+        raise HTTPException(422, {"code": "FEATURE_DISABLED_IN_LITE_MODE", "message": "Select remote evaluation candidates in lite mode."})
 
     _upsert_suite_from_request(req)
     env = read_env()
@@ -9848,10 +9897,12 @@ def _recover_managed_jobs() -> dict:
 def _startup_runtime_reconciliation() -> None:
     _runtime_store().schema_version()
     _recover_evaluation_jobs()
-    _recover_managed_jobs()
+    if LLM_MANAGER_MODE == "full":
+        _recover_managed_jobs()
     if _env_flag(os.getenv("EVAL_WORKER_AUTOSTART"), True):
         _ensure_eval_worker_started()
-    if _env_flag(os.getenv("EVAL_SCHEDULER_AUTOSTART"), True):
+    scheduler_default = LLM_MANAGER_MODE == "full"
+    if _env_flag(os.getenv("EVAL_SCHEDULER_AUTOSTART"), scheduler_default):
         _ensure_evaluation_scheduler_started()
 
 
@@ -10876,6 +10927,8 @@ def _readiness_snapshot(
     policies_doc = provider_policies if isinstance(provider_policies, dict) else read_provider_policies()
     local_doc = models_doc.get("local", {}) if isinstance(models_doc.get("local", {}), dict) else {}
     local_rows = local_doc.get("slots", []) if isinstance(local_doc.get("slots", []), list) else []
+    if LLM_MANAGER_MODE == "lite":
+        local_rows = []
 
     lanes: dict[str, dict] = {}
     capability_sources: dict[str, list[dict]] = {
@@ -10918,9 +10971,9 @@ def _readiness_snapshot(
         if provider == "openrouter":
             for name in ("free", "paid"):
                 if isinstance(provider_doc.get(name, []), list):
-                    rows.extend(provider_doc[name])
+                    rows.extend(provider_doc.get(name, []))
         elif isinstance(provider_doc.get(bucket, []), list):
-            rows.extend(provider_doc[bucket])
+            rows.extend(provider_doc.get(bucket, []))
         for row in rows:
             if not isinstance(row, dict) or not bool(row.get("enabled", True)):
                 continue
@@ -10939,7 +10992,7 @@ def _readiness_snapshot(
         for name, sources in capability_sources.items()
     }
     provider_config_ok = bool(models_doc) and bool(policies_doc)
-    required_capabilities = ("chat", "completions", "embeddings")
+    required_capabilities = ("chat", "completions") if LLM_MANAGER_MODE == "lite" else ("chat", "completions", "embeddings")
     ok = provider_config_ok and all(capabilities[name]["available"] for name in required_capabilities)
     unavailable_lanes = [
         mode
@@ -10965,6 +11018,9 @@ def health():
     env = read_env()
     provider_models = read_provider_models()
     provider_policies = read_provider_policies()
+    if LLM_MANAGER_MODE == "lite":
+        readiness = _readiness_snapshot(env, provider_models, provider_policies)
+        return {"ok": True, "mode": "lite", "degraded": not readiness["ok"], "readiness": readiness}
     chat_engine = _engine_def("chat", env=env, provider_models=provider_models)
     intent_engine = _engine_def("intent", env=env, provider_models=provider_models)
     small_engine = _engine_def("small", env=env, provider_models=provider_models)
@@ -11008,6 +11064,14 @@ def health():
     info["small_up"] = bool(readiness["lanes"].get("small", {}).get("available", False))
     info["embed_up"] = bool(readiness["lanes"].get("embed", {}).get("available", False))
     return info
+
+
+@app.get("/capabilities")
+def instance_capabilities():
+    full = LLM_MANAGER_MODE == "full"
+    return {"mode": LLM_MANAGER_MODE, "restart_required_to_change": True,
+            "features": {"local_models": full, "resources": full, "companions": full,
+                         "component_setup": full, "remote_routing": True, "remote_evaluation": True}}
 
 
 @app.get("/ready")

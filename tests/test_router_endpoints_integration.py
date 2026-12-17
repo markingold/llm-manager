@@ -199,6 +199,27 @@ def test_local_dispatch_routes_by_alias_but_sends_actual_served_model(monkeypatc
     assert captured["payload"]["model"] == "chat-checkpoint"
 
 
+def test_lite_chat_http_skips_local_and_routes_remotely(monkeypatch: pytest.MonkeyPatch):
+    _configure(_catalog(), _policies(["local", "openai"]))
+    monkeypatch.setattr(server, "LLM_MANAGER_MODE", "lite")
+    monkeypatch.setattr(server, "_maybe_refresh_openrouter_catalog", lambda *_args, **_kwargs: {})
+    dispatched = []
+
+    def dispatch(provider, env, payload, provider_models=None):
+        dispatched.append(provider)
+        return {
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "remote"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+        }
+
+    monkeypatch.setattr(server, "_dispatch_provider_chat", dispatch)
+    with TestClient(server.app) as client:
+        response = client.post("/router/chat", json={"messages": [{"role": "user", "content": "hello"}]})
+    assert response.status_code == 200, response.text
+    assert response.json()["provider"] == "openai"
+    assert dispatched == ["openai"]
+
+
 def test_chat_endpoint_records_local_error_then_falls_back_to_openai(monkeypatch: pytest.MonkeyPatch):
     _configure(_catalog(), _policies(["local", "openai"]))
     monkeypatch.setattr(server, "_maybe_refresh_openrouter_catalog", lambda *_args, **_kwargs: {})
