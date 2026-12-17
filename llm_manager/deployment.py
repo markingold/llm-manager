@@ -6,6 +6,7 @@ import os
 import pwd
 import shutil
 import sys
+import sysconfig
 import tempfile
 from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
@@ -52,6 +53,9 @@ def default_asset_root() -> Path:
     source_root = Path(__file__).resolve().parent.parent
     if (source_root / "deploy" / "systemd").exists():
         return source_root
+    installed_assets = Path(sysconfig.get_path("data")) / "share" / "llm-manager"
+    if installed_assets.is_dir():
+        return installed_assets
     try:
         return Path(distribution("llm-manager").locate_file("share/llm-manager"))
     except PackageNotFoundError:
@@ -158,6 +162,32 @@ def doctor(asset_root: Path, engines_root: Path | None = None) -> dict:
     }
 
 
+def doctor_lite(asset_root: Path) -> dict:
+    """Validate the remote-only assets without inspecting local engines."""
+    required = (
+        "config/provider_models.json", "config/provider_policies.json",
+        "config/settings.example.env", "config/component_registry.json", "systemd/llm-manager-lite.service",
+        "web/index.html", "web/app.js", "web/js/api.js", "web/js/ui-core.js",
+        *(f"web/js/domains/{name}.js" for name in
+          ("shell", "operations", "resources", "setup", "router", "evaluation", "governance", "providers-budget")),
+    )
+    errors = [f"missing packaged asset: {item}" for item in required if not _asset_path(asset_root, item).is_file()]
+    for name, migrator in (("provider_models.json", migrate_provider_models),
+                           ("provider_policies.json", migrate_provider_policies)):
+        try:
+            migrator(json.loads(_asset_path(asset_root, f"config/{name}").read_text()))
+        except Exception as exc:
+            errors.append(f"invalid {name}: {exc}")
+    try:
+        load_component_document(_asset_path(asset_root, "config/component_registry.json"))
+    except Exception as exc:
+        errors.append(f"invalid component_registry.json: {exc}")
+    with tempfile.TemporaryDirectory(prefix="llm-manager-lite-doctor-") as temp_dir:
+        if SQLiteRuntimeStore(Path(temp_dir) / "runtime.db").schema_version() != RUNTIME_SCHEMA_VERSION:
+            errors.append("runtime SQLite migration failed")
+    return {"ok": not errors, "profile": "lite", "asset_root": str(asset_root), "errors": errors}
+
+
 def bootstrap(
     asset_root: Path,
     home: Path,
@@ -167,6 +197,7 @@ def bootstrap(
     sudoers_dir: Path | None = None,
     run_dir: Path | None = None,
     service_user: str | None = None,
+    profile: str = "full",
 ) -> dict:
     created: list[str] = []
     skipped: list[str] = []
@@ -178,11 +209,15 @@ def bootstrap(
         except KeyError as exc:
             raise ValueError(f"service user does not exist: {service_user}") from exc
         service_identity = (account.pw_uid, account.pw_gid)
-    extra_dirs = [path for path in (systemd_dir, sudoers_dir, run_dir) if path is not None]
-    for path in (home / "run/state", home / "run/logs", home / "secrets", home / "openclaw", config_dir, web_dir, *extra_dirs):
+    extra_dirs = [path for path in ((systemd_dir,) if profile == "lite" else (systemd_dir, sudoers_dir, run_dir))
+                  if path is not None]
+    home_dirs = [home / "run/state", home / "run/logs", home / "secrets"]
+    if profile == "full":
+        home_dirs.append(home / "openclaw")
+    for path in (*home_dirs, config_dir, web_dir, *extra_dirs):
         path.mkdir(parents=True, exist_ok=True)
     (home / "secrets").chmod(0o700)
-    home_owned_dirs = (home, home / "run", home / "run/state", home / "run/logs", home / "secrets", home / "openclaw")
+    home_owned_dirs = (home, home / "run", *home_dirs)
     if service_identity:
         for path in home_owned_dirs:
             os.chown(path, *service_identity)
@@ -201,18 +236,25 @@ def bootstrap(
         "config/backend-pins.json": config_dir / "backend-pins.json",
         "config/component_registry.json": config_dir / "component_registry.json",
     }
+    if profile == "lite":
+        copies = {key: value for key, value in copies.items() if key in {
+            "config/provider_models.json", "config/provider_policies.json", "config/settings.example.env",
+            "config/component_registry.json"}}
     if systemd_dir is not None:
-        copies.update({
+        if profile == "lite":
+            copies["systemd/llm-manager-lite.service"] = systemd_dir / "llm-manager-lite.service"
+        else:
+            copies.update({
             "systemd/llm-manager-api.service": systemd_dir / "llm-manager-api.service",
             "systemd/llm-manager-engine@.service": systemd_dir / "llm-manager-engine@.service",
             "systemd/llm-dual.service": systemd_dir / "llm-dual.service",
             "systemd/llm-sillytavern.service": systemd_dir / "llm-sillytavern.service",
             "systemd/llm-openclaw.service": systemd_dir / "llm-openclaw.service",
             "systemd/llm-tgw-webui.service": systemd_dir / "llm-tgw-webui.service",
-        })
-    if sudoers_dir is not None:
+            })
+    if profile == "full" and sudoers_dir is not None:
         copies["sudoers/llm-manager"] = sudoers_dir / "llm-manager"
-    if run_dir is not None:
+    if profile == "full" and run_dir is not None:
         for filename in (
             "engine_launcher.py",
             "launch_tgw.py",
@@ -263,6 +305,7 @@ def bootstrap(
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Validate or bootstrap an llm-manager installation")
     parser.add_argument("command", choices=("doctor", "bootstrap"))
+    parser.add_argument("--profile", choices=("full", "lite"), default="full")
     parser.add_argument("--asset-root", type=Path, default=None)
     parser.add_argument("--home", type=Path, default=Path("/var/lib/llm-manager"))
     parser.add_argument("--config-dir", type=Path, default=Path("/etc/llm-manager"))
@@ -275,7 +318,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     asset_root = (args.asset_root or default_asset_root()).resolve()
     result = (
-        doctor(asset_root, args.engines_root)
+        (doctor_lite(asset_root) if args.profile == "lite" else doctor(asset_root, args.engines_root))
         if args.command == "doctor"
         else bootstrap(
             asset_root,
@@ -286,6 +329,7 @@ def main(argv: list[str] | None = None) -> None:
             args.sudoers_dir,
             args.run_dir,
             args.service_user,
+            args.profile,
         )
     )
     print(json.dumps(result, indent=2, sort_keys=True))

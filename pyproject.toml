@@ -71,6 +71,7 @@ packages = ["llm_manager", "llm_manager.evaluation", "llm_manager.providers", "l
 ]
 "share/llm-manager/systemd" = [
   "deploy/systemd/llm-manager-api.service",
+  "deploy/systemd/llm-manager-lite.service",
   "deploy/systemd/llm-manager-engine@.service",
   "deploy/systemd/llm-dual.service",
   "deploy/systemd/llm-sillytavern.service",

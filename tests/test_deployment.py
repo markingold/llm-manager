@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -76,3 +78,40 @@ def test_bootstrap_can_assign_runtime_and_config_ownership(
     assert os.stat(config).st_mode & 0o777 == 0o770
     assert os.stat(config / "provider_models.json").st_mode & 0o777 == 0o660
     assert os.stat(config / "component_registry.json").st_mode & 0o777 == 0o640
+
+
+def test_lite_clean_host_bootstrap_and_startup(tmp_path: Path):
+    source = Path(__file__).resolve().parents[1]
+    assert deployment.doctor_lite(source)["ok"]
+    home, config, web = tmp_path / "home", tmp_path / "config", tmp_path / "web"
+    units, sudoers, engines = tmp_path / "units", tmp_path / "sudoers", tmp_path / "absent-engines"
+    result = deployment.bootstrap(source, home, config, web, units, sudoers, tmp_path / "launchers", profile="lite")
+    assert result["ok"]
+    assert (units / "llm-manager-lite.service").is_file()
+    assert not sudoers.exists()
+    assert not engines.exists()
+    assert not (tmp_path / "launchers").exists()
+    assert not (home / "openclaw").exists()
+    script = """
+from fastapi.testclient import TestClient
+from llm_manager import server
+with TestClient(server.app) as client:
+    assert client.get('/capabilities').json()['mode'] == 'lite'
+    assert client.get('/health').status_code == 200
+    assert client.get('/models').status_code == 404
+"""
+    env = {**os.environ, "LLM_MANAGER_MODE": "lite", "LLM_MANAGER_HOME": str(home),
+           "LLM_MANAGER_CONFIG_DIR": str(config), "LLM_MANAGER_ENGINES_ROOT": str(engines),
+           "LLM_MANAGER_GLOBAL_ENV_PATH": str(home / "no-global.env"),
+           "EVAL_WORKER_AUTOSTART": "false", "EVAL_SCHEDULER_AUTOSTART": "false"}
+    proc = subprocess.run([sys.executable, "-c", script], cwd=source, env=env, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    assert not engines.exists()
+
+
+def test_installed_assets_use_virtualenv_data_directory(tmp_path: Path, monkeypatch):
+    asset_root = tmp_path / "venv" / "share" / "llm-manager"
+    asset_root.mkdir(parents=True)
+    monkeypatch.setattr(deployment, "__file__", str(tmp_path / "site-packages" / "llm_manager" / "deployment.py"))
+    monkeypatch.setattr(deployment.sysconfig, "get_path", lambda name: str(tmp_path / "venv"))
+    assert deployment.default_asset_root() == asset_root
