@@ -13,6 +13,7 @@ These are the top-level documents to use when deciding what to build next:
 
 These are the maintainable source plans that replace the old single-file engine plan:
 
+- `EVALUATION_V2_PLAN.md` - proposed model/prompt evaluation upgrade, corpus, grading, execution, calibration, and rollout gates; awaiting approval
 - `BACKEND_ARCHITECTURE_PLAN.md` - local backend architecture, engine inventory, and backend integration strategy
 - `EXLLAMA_CONVERSION_PLAN.md` - EXL2 and EXL3 research, conversion workflows, and ExLlama-lane decisions
 

@@ -30,6 +30,7 @@
 
 - [Roadmap](plans/ROADMAP.md) — current delivered phases and remaining priorities
 - [Checklist](plans/CHECKLIST.md) — reviewable active backlog
+- [Evaluation v2 proposal](plans/EVALUATION_V2_PLAN.md) — model/prompt test library, reliable grading, budgets, and evidence-based promotion; awaiting approval
 - [Design decisions](plans/DESIGN_DECISIONS.md)
 - [Technology watch](plans/TECH_WATCH.md)
 
